@@ -7,10 +7,10 @@ This script:
 - Forms candidate market-neutral pairs
 - Tests statistical relationships
 - Calculates spreads and hedge ratios
-- Applies simple execution-cost and borrow assumptions
+- Applies transaction costs, borrow cost, and financing spread
 - Runs a basic event-aware backtest
 - Calculates full-period and rolling Sharpe ratios
-- Saves signals, trades, NAV, and performance results
+- Saves candidate statistics, returns, NAV, trades, and performance
 
 This stage does NOT:
 - Make final investment decisions
@@ -27,21 +27,18 @@ import hashlib
 import json
 import logging
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import yaml
 import yfinance as yf
 from dotenv import load_dotenv
-from statsmodels.tsa.stattools import adfuller, kpss
 from statsmodels.regression.linear_model import OLS
 from statsmodels.tools.tools import add_constant
-
-# ---------------------------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------------------------
+from statsmodels.tsa.stattools import adfuller, kpss
 
 ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT / "config" / "uk_financials.yaml"
@@ -75,10 +72,10 @@ DEFAULT_CONFIG = {
         "minimum_correlation": 0.50,
         "minimum_half_life_days": 5,
         "maximum_half_life_days": 60,
+        "rolling_window_days": 60,
     },
     "backtest": {
         "initial_date": "2023-01-01",
-        "rebalance_frequency": "daily",
         "cost_bps_per_side": 10,
         "borrow_cost_annual": 0.03,
         "financing_spread_annual": 0.01,
@@ -107,7 +104,7 @@ DEFAULT_CONFIG = {
 }
 
 
-def load_config() -> dict:
+def load_config():
     if CONFIG_PATH.exists():
         with CONFIG_PATH.open("r", encoding="utf-8") as file:
             config = yaml.safe_load(file)
@@ -121,11 +118,7 @@ def load_config() -> dict:
     return DEFAULT_CONFIG
 
 
-# ---------------------------------------------------------------------------
-# Logging
-# ---------------------------------------------------------------------------
-
-def configure_logging() -> logging.Logger:
+def configure_logging():
     log_dir = ROOT / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
 
@@ -144,18 +137,16 @@ def configure_logging() -> logging.Logger:
     console_handler.setFormatter(formatter)
     logger.addHandler(console_handler)
 
-    file_handler = logging.FileHandler(log_dir / "stage2_signals_backtester.log")
+    file_handler = logging.FileHandler(
+        log_dir / "stage2_signals_backtester.log"
+    )
     file_handler.setFormatter(formatter)
     logger.addHandler(file_handler)
 
     return logger
 
 
-# ---------------------------------------------------------------------------
-# Price loading and caching
-# ---------------------------------------------------------------------------
-
-def calculate_file_hash(file_path: Path) -> str:
+def calculate_file_hash(file_path):
     hasher = hashlib.sha256()
 
     with file_path.open("rb") as file:
@@ -165,33 +156,7 @@ def calculate_file_hash(file_path: Path) -> str:
     return hasher.hexdigest()
 
 
-def load_or_download_prices(
-    ticker: str,
-    config: dict,
-    logger: logging.Logger,
-) -> pd.DataFrame:
-    cache_dir = ROOT / config["data"]["cache_dir"]
-    snapshot_dir = ROOT / config["data"]["snapshot_dir"]
-
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    snapshot_dir.mkdir(parents=True, exist_ok=True)
-
-    cache_path = cache_dir / f"{ticker.replace('.', '_')}_prices.parquet"
-
-    if cache_path.exists():
-        logger.info(f"Loading cached prices for {ticker}")
-        return pd.read_parquet(cache_path)
-
-    logger.info(f"Downloading prices for {ticker}")
-
-    dataframe = yf.download(
-        ticker,
-        start=config["backtest"]["initial_date"],
-        end=datetime.today().strftime("%Y-%m-%d"),
-        auto_adjust=True,
-        progress=False,
-    )
-
+def clean_yfinance_dataframe(dataframe, ticker, config):
     if dataframe.empty:
         raise ValueError(f"No price data returned for {ticker}")
 
@@ -209,13 +174,83 @@ def load_or_download_prices(
         }
     )
 
+    required_columns = [
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+    ]
+
+    missing_columns = [
+        column for column in required_columns
+        if column not in dataframe.columns
+    ]
+
+    if missing_columns:
+        raise ValueError(
+            f"Missing required price columns for {ticker}: "
+            f"{missing_columns}"
+        )
+
     dataframe.index.name = "date"
     dataframe = dataframe.reset_index()
 
+    dataframe["date"] = pd.to_datetime(dataframe["date"])
     dataframe["ticker"] = ticker
     dataframe["currency"] = config["currency"]
     dataframe["source"] = config["data"]["price_source"]
     dataframe["usage"] = config["data"]["price_source_usage"]
+
+    dataframe = dataframe.sort_values("date").drop_duplicates(
+        subset=["date"],
+        keep="last",
+    )
+
+    dataframe = dataframe.dropna(
+        subset=[
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+        ]
+    )
+
+    if dataframe.empty:
+        raise ValueError(f"No valid price rows returned for {ticker}")
+
+    return dataframe
+
+
+def load_or_download_prices(ticker, config, logger):
+    cache_dir = ROOT / config["data"]["cache_dir"]
+    snapshot_dir = ROOT / config["data"]["snapshot_dir"]
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    snapshot_dir.mkdir(parents=True, exist_ok=True)
+
+    cache_path = cache_dir / f"{ticker.replace('.', '_')}_prices.parquet"
+
+    if cache_path.exists():
+        logger.info(f"Loading cached prices for {ticker}")
+        return pd.read_parquet(cache_path)
+
+    logger.info(f"Downloading prices for {ticker}")
+
+    raw_dataframe = yf.download(
+        ticker,
+        start=config["backtest"]["initial_date"],
+        end=datetime.today().strftime("%Y-%m-%d"),
+        auto_adjust=True,
+        progress=False,
+    )
+
+    dataframe = clean_yfinance_dataframe(
+        dataframe=raw_dataframe,
+        ticker=ticker,
+        config=config,
+    )
 
     dataframe.to_parquet(cache_path, index=False)
 
@@ -225,7 +260,9 @@ def load_or_download_prices(
         "source": "Yahoo Finance",
         "source_url": "https://finance.yahoo.com",
         "usage": config["data"]["price_source_usage"],
-        "license_status": "Research-only; verify terms before redistribution",
+        "license_status": (
+            "Research-only; verify terms before redistribution"
+        ),
         "pull_timestamp": datetime.now(timezone.utc).isoformat(),
         "transformation_version": "1.0",
         "row_count": len(dataframe),
@@ -242,10 +279,7 @@ def load_or_download_prices(
     return dataframe
 
 
-def load_price_universe(
-    config: dict,
-    logger: logging.Logger,
-) -> dict[str, pd.DataFrame]:
+def load_price_universe(config, logger):
     price_data = {}
 
     for ticker in config["tickers"]:
@@ -255,33 +289,39 @@ def load_price_universe(
                 config=config,
                 logger=logger,
             )
-
         except Exception as error:
             logger.error(f"Failed to load {ticker}: {error}")
 
     return price_data
 
 
-# ---------------------------------------------------------------------------
-# Statistical tests
-# ---------------------------------------------------------------------------
+def align_close_prices(
+    first_prices,
+    second_prices,
+    first_ticker,
+    second_ticker,
+):
+    first_close = first_prices.set_index("date")["close"]
+    second_close = second_prices.set_index("date")["close"]
 
-def calculate_correlation(
-    first_prices: pd.Series,
-    second_prices: pd.Series,
-) -> float:
-    combined = pd.concat(
-        [first_prices, second_prices],
+    aligned = pd.concat(
+        [first_close, second_close],
         axis=1,
     ).dropna()
 
-    if len(combined) < 30:
+    aligned.columns = [first_ticker, second_ticker]
+
+    return aligned
+
+
+def calculate_correlation(aligned):
+    if len(aligned) < 30:
         return np.nan
 
-    return combined.iloc[:, 0].corr(combined.iloc[:, 1])
+    return float(aligned.iloc[:, 0].corr(aligned.iloc[:, 1]))
 
 
-def run_adf_test(series: pd.Series) -> dict:
+def run_adf_test(series):
     series = series.dropna()
 
     if len(series) < 30:
@@ -290,15 +330,21 @@ def run_adf_test(series: pd.Series) -> dict:
             "p_value": np.nan,
         }
 
-    result = adfuller(series, autolag="AIC")
+    try:
+        result = adfuller(series, autolag="AIC")
 
-    return {
-        "statistic": result[0],
-        "p_value": result[1],
-    }
+        return {
+            "statistic": float(result[0]),
+            "p_value": float(result[1]),
+        }
+    except Exception:
+        return {
+            "statistic": np.nan,
+            "p_value": np.nan,
+        }
 
 
-def run_kpss_test(series: pd.Series) -> dict:
+def run_kpss_test(series):
     series = series.dropna()
 
     if len(series) < 30:
@@ -311,10 +357,9 @@ def run_kpss_test(series: pd.Series) -> dict:
         result = kpss(series, regression="c", nlags="auto")
 
         return {
-            "statistic": result[0],
-            "p_value": result[1],
+            "statistic": float(result[0]),
+            "p_value": float(result[1]),
         }
-
     except Exception:
         return {
             "statistic": np.nan,
@@ -322,10 +367,7 @@ def run_kpss_test(series: pd.Series) -> dict:
         }
 
 
-def calculate_ols_hedge_ratio(
-    dependent_prices: pd.Series,
-    independent_prices: pd.Series,
-) -> dict:
+def calculate_ols_hedge_ratio(dependent_prices, independent_prices):
     combined = pd.concat(
         [dependent_prices, independent_prices],
         axis=1,
@@ -340,15 +382,24 @@ def calculate_ols_hedge_ratio(
     dependent = combined.iloc[:, 0]
     independent = combined.iloc[:, 1]
 
-    model = OLS(dependent, add_constant(independent)).fit()
+    try:
+        model = OLS(
+            dependent,
+            add_constant(independent),
+        ).fit()
 
-    return {
-        "hedge_ratio": float(model.params.iloc[1]),
-        "r_squared": float(model.rsquared),
-    }
+        return {
+            "hedge_ratio": float(model.params.iloc[1]),
+            "r_squared": float(model.rsquared),
+        }
+    except Exception:
+        return {
+            "hedge_ratio": np.nan,
+            "r_squared": np.nan,
+        }
 
 
-def calculate_half_life(spread: pd.Series) -> float:
+def calculate_half_life(spread):
     spread = spread.dropna()
 
     if len(spread) < 60:
@@ -359,24 +410,21 @@ def calculate_half_life(spread: pd.Series) -> float:
 
     delta_spread = current_spread - lagged_spread
 
-    model = OLS(
-        delta_spread,
-        add_constant(lagged_spread),
-    ).fit()
+    try:
+        model = OLS(
+            delta_spread,
+            add_constant(lagged_spread),
+        ).fit()
 
-    beta = model.params.iloc[1]
+        beta = float(model.params.iloc[1])
+    except Exception:
+        return np.nan
 
     if beta >= 0:
         return np.nan
 
-    half_life = -np.log(2) / beta
+    return float(-np.log(2) / beta)
 
-    return float(half_life)
-
-
-# ---------------------------------------------------------------------------
-# Pair evaluation
-# ---------------------------------------------------------------------------
 
 @dataclass
 class PairCandidate:
@@ -396,68 +444,77 @@ class PairCandidate:
 
 
 def evaluate_pair(
-    first_ticker: str,
-    second_ticker: str,
-    first_prices: pd.DataFrame,
-    second_prices: pd.DataFrame,
-    config: dict,
-) -> PairCandidate:
+    first_ticker,
+    second_ticker,
+    first_prices,
+    second_prices,
+    config,
+):
     signals = config["signals"]
 
-    first_close = first_prices.set_index("date")["close"]
-    second_close = second_prices.set_index("date")["close"]
-
-    aligned = pd.concat(
-        [first_close, second_close],
-        axis=1,
-    ).dropna()
-
-    aligned.columns = [first_ticker, second_ticker]
-
-    correlation = calculate_correlation(
-        first_prices=aligned[first_ticker],
-        second_prices=aligned[second_ticker],
+    aligned = align_close_prices(
+        first_prices=first_prices,
+        second_prices=second_prices,
+        first_ticker=first_ticker,
+        second_ticker=second_ticker,
     )
 
+    correlation = calculate_correlation(aligned)
+
     hedge_result = calculate_ols_hedge_ratio(
-        dependent_prices=aligned[first_ticker],
-        independent_prices=aligned[second_ticker],
+        dependent_prices=aligned.iloc[:, 0],
+        independent_prices=aligned.iloc[:, 1],
     )
 
     hedge_ratio = hedge_result["hedge_ratio"]
 
-    if np.isnan(hedge_ratio):
+    if pd.isna(hedge_ratio):
         spread = pd.Series(dtype=float)
     else:
-        spread = aligned[first_ticker] - hedge_ratio * aligned[second_ticker]
+        spread = (
+            aligned.iloc[:, 0]
+            - hedge_ratio * aligned.iloc[:, 1]
+        )
 
     adf_result = run_adf_test(spread)
     kpss_result = run_kpss_test(spread)
     half_life = calculate_half_life(spread)
 
-    spread_mean = spread.mean() if not spread.empty else np.nan
-    spread_std = spread.std() if not spread.empty else np.nan
-
-    if np.isnan(spread_std) or spread_std == 0:
+    if spread.empty:
+        spread_mean = np.nan
+        spread_std = np.nan
         current_z_score = np.nan
     else:
-        current_z_score = (spread.iloc[-1] - spread_mean) / spread_std
+        spread_mean = float(spread.mean())
+        spread_std = float(spread.std())
+
+        if pd.isna(spread_std) or spread_std == 0:
+            current_z_score = np.nan
+        else:
+            current_z_score = float(
+                (spread.iloc[-1] - spread_mean) / spread_std
+            )
 
     rejection_reasons = []
 
-    if np.isnan(correlation) or correlation < signals["minimum_correlation"]:
+    if (
+        pd.isna(correlation)
+        or correlation < signals["minimum_correlation"]
+    ):
         rejection_reasons.append("Correlation below minimum")
 
-    if np.isnan(hedge_ratio):
+    if pd.isna(hedge_ratio):
         rejection_reasons.append("Hedge ratio unavailable")
 
     if (
-        np.isnan(adf_result["p_value"])
+        pd.isna(adf_result["p_value"])
         or adf_result["p_value"] > signals["adf_p_value_maximum"]
     ):
-        rejection_reasons.append("ADF test does not support mean reversion")
+        rejection_reasons.append(
+            "ADF test does not support mean reversion"
+        )
 
-    if np.isnan(half_life):
+    if pd.isna(half_life):
         rejection_reasons.append("Half-life unavailable")
 
     elif (
@@ -488,11 +545,7 @@ def evaluate_pair(
     )
 
 
-def generate_pair_candidates(
-    price_data: dict[str, pd.DataFrame],
-    config: dict,
-    logger: logging.Logger,
-) -> list[PairCandidate]:
+def generate_pair_candidates(price_data, config, logger):
     tickers = list(price_data.keys())
     candidates = []
 
@@ -515,162 +568,136 @@ def generate_pair_candidates(
     return candidates
 
 
-# ---------------------------------------------------------------------------
-# Backtester
-# ---------------------------------------------------------------------------
-
 class PairBacktester:
-    def __init__(
-        self,
-        config: dict,
-        logger: logging.Logger,
-    ):
+    def __init__(self, config, logger):
         self.config = config
         self.logger = logger
-
         self.paper_nav = config["paper_nav"]
-        self.cost_bps_per_side = config["backtest"][
-            "cost_bps_per_side"
-        ]
 
-        self.borrow_cost_annual = config["backtest"][
-            "borrow_cost_annual"
-        ]
-
+        self.cost_bps_per_side = config["backtest"]["cost_bps_per_side"]
+        self.borrow_cost_annual = config["backtest"]["borrow_cost_annual"]
         self.financing_spread_annual = config["backtest"][
             "financing_spread_annual"
         ]
-
         self.risk_free_rate_annual = config["backtest"][
             "risk_free_rate_annual"
         ]
 
-    def calculate_daily_costs(
-        self,
-        gross_exposure: float,
-    ) -> float:
-        daily_cost = (
+    def calculate_transaction_cost(self, gross_exposure):
+        return gross_exposure * (self.cost_bps_per_side / 10000)
+
+    def calculate_daily_carry_cost(self, gross_exposure):
+        return (
             gross_exposure
-            * (
-                self.borrow_cost_annual
-                + self.financing_spread_annual
-            )
+            * (self.borrow_cost_annual + self.financing_spread_annual)
             / 252
         )
 
-        return daily_cost
-
-    def backtest_pair(
-        self,
-        candidate: PairCandidate,
-        first_prices: pd.DataFrame,
-        second_prices: pd.DataFrame,
-    ) -> dict:
+    def backtest_pair(self, candidate, first_prices, second_prices):
         signals = self.config["signals"]
 
-        first_close = first_prices.set_index("date")["close"]
-        second_close = second_prices.set_index("date")["close"]
+        aligned = align_close_prices(
+            first_prices=first_prices,
+            second_prices=second_prices,
+            first_ticker=candidate.long_ticker,
+            second_ticker=candidate.short_ticker,
+        )
 
-        aligned = pd.concat(
-            [first_close, second_close],
-            axis=1,
-        ).dropna()
-
-        aligned.columns = [
-            candidate.long_ticker,
-            candidate.short_ticker,
-        ]
-
-        if candidate.hedge_ratio is None or np.isnan(candidate.hedge_ratio):
+        if candidate.hedge_ratio is None or pd.isna(
+            candidate.hedge_ratio
+        ):
             return {
                 "candidate": candidate,
-                "returns": pd.Series(dtype=float),
-                "nav": pd.Series(dtype=float),
+                "returns": pd.Series(dtype=float, name="strategy_return"),
+                "nav": pd.Series(dtype=float, name="paper_nav"),
                 "trades": pd.DataFrame(),
             }
 
         spread = (
-            aligned[candidate.long_ticker]
-            - candidate.hedge_ratio
-            * aligned[candidate.short_ticker]
+            aligned.iloc[:, 0]
+            - candidate.hedge_ratio * aligned.iloc[:, 1]
         )
 
-        spread_mean = spread.shift(1).rolling(
-            window=60,
+        rolling_mean = spread.shift(1).rolling(
+            window=signals["rolling_window_days"],
             min_periods=30,
         ).mean()
 
-        spread_std = spread.shift(1).rolling(
-            window=60,
+        rolling_std = spread.shift(1).rolling(
+            window=signals["rolling_window_days"],
             min_periods=30,
         ).std()
 
-        z_score = (spread - spread_mean) / spread_std
+        z_score = (spread - rolling_mean) / rolling_std
 
         position = 0
-        entry_price_long = None
-        entry_price_short = None
         trade_records = []
         strategy_returns = []
+
+        gross_exposure = self.config["risk"][
+            "max_gross_exposure_per_pair"
+        ]
+
+        daily_carry_cost = self.calculate_daily_carry_cost(
+            gross_exposure=gross_exposure
+        )
+
+        transaction_cost = self.calculate_transaction_cost(
+            gross_exposure=gross_exposure
+        )
 
         for current_date in aligned.index:
             current_z = z_score.loc[current_date]
 
-            if np.isnan(current_z):
+            if pd.isna(current_z):
                 strategy_returns.append(0.0)
                 continue
 
-            previous_return = 0.0
+            daily_return = 0.0
+            trade_executed = False
 
             if position != 0:
-                previous_date = aligned.index[
-                    aligned.index.get_loc(current_date) - 1
-                ]
+                previous_position = aligned.index.get_loc(current_date) - 1
 
-                long_return = (
-                    aligned.loc[current_date, candidate.long_ticker]
-                    / aligned.loc[previous_date, candidate.long_ticker]
-                    - 1
-                )
+                if previous_position >= 0:
+                    previous_date = aligned.index[previous_position]
 
-                short_return = (
-                    aligned.loc[current_date, candidate.short_ticker]
-                    / aligned.loc[previous_date, candidate.short_ticker]
-                    - 1
-                )
-
-                gross_exposure = (
-                    self.config["risk"][
-                        "max_gross_exposure_per_pair"
-                    ]
-                )
-
-                previous_return = (
-                    gross_exposure
-                    * (
-                        long_return
-                        - candidate.hedge_ratio * short_return
+                    long_return = (
+                        aligned.loc[current_date, candidate.long_ticker]
+                        / aligned.loc[
+                            previous_date,
+                            candidate.long_ticker,
+                        ]
+                        - 1
                     )
-                )
 
-                daily_cost = self.calculate_daily_costs(
-                    gross_exposure=gross_exposure
-                )
+                    short_return = (
+                        aligned.loc[current_date, candidate.short_ticker]
+                        / aligned.loc[
+                            previous_date,
+                            candidate.short_ticker,
+                        ]
+                        - 1
+                    )
 
-                previous_return -= daily_cost
+                    if position == 1:
+                        daily_return = gross_exposure * (
+                            long_return
+                            - candidate.hedge_ratio * short_return
+                        )
+
+                    elif position == -1:
+                        daily_return = gross_exposure * (
+                            -long_return
+                            + candidate.hedge_ratio * short_return
+                        )
+
+                    daily_return -= daily_carry_cost
 
             if position == 0:
                 if current_z <= -signals["entry_z_score"]:
                     position = 1
-                    entry_price_long = aligned.loc[
-                        current_date,
-                        candidate.long_ticker,
-                    ]
-
-                    entry_price_short = aligned.loc[
-                        current_date,
-                        candidate.short_ticker,
-                    ]
+                    trade_executed = True
 
                     trade_records.append(
                         {
@@ -680,20 +707,13 @@ class PairBacktester:
                             "short_ticker": candidate.short_ticker,
                             "z_score": current_z,
                             "hedge_ratio": candidate.hedge_ratio,
+                            "transaction_cost": transaction_cost,
                         }
                     )
 
                 elif current_z >= signals["entry_z_score"]:
                     position = -1
-                    entry_price_long = aligned.loc[
-                        current_date,
-                        candidate.long_ticker,
-                    ]
-
-                    entry_price_short = aligned.loc[
-                        current_date,
-                        candidate.short_ticker,
-                    ]
+                    trade_executed = True
 
                     trade_records.append(
                         {
@@ -703,6 +723,7 @@ class PairBacktester:
                             "short_ticker": candidate.short_ticker,
                             "z_score": current_z,
                             "hedge_ratio": candidate.hedge_ratio,
+                            "transaction_cost": transaction_cost,
                         }
                     )
 
@@ -712,6 +733,7 @@ class PairBacktester:
                     or current_z <= -signals["stop_loss_z_score"]
                 ):
                     position = 0
+                    trade_executed = True
 
                     trade_records.append(
                         {
@@ -721,6 +743,7 @@ class PairBacktester:
                             "short_ticker": candidate.short_ticker,
                             "z_score": current_z,
                             "hedge_ratio": candidate.hedge_ratio,
+                            "transaction_cost": transaction_cost,
                         }
                     )
 
@@ -730,6 +753,7 @@ class PairBacktester:
                     or current_z >= signals["stop_loss_z_score"]
                 ):
                     position = 0
+                    trade_executed = True
 
                     trade_records.append(
                         {
@@ -739,17 +763,23 @@ class PairBacktester:
                             "short_ticker": candidate.short_ticker,
                             "z_score": current_z,
                             "hedge_ratio": candidate.hedge_ratio,
+                            "transaction_cost": transaction_cost,
                         }
                     )
 
-            strategy_returns.append(previous_return)
+            if trade_executed:
+                daily_return -= transaction_cost
+
+            strategy_returns.append(daily_return)
 
         returns = pd.Series(
             strategy_returns,
             index=aligned.index,
+            name="strategy_return",
         )
 
         nav = (1 + returns).cumprod() * self.paper_nav
+        nav.name = "paper_nav"
 
         trades = pd.DataFrame(trade_records)
 
@@ -761,15 +791,11 @@ class PairBacktester:
         }
 
 
-# ---------------------------------------------------------------------------
-# Performance metrics
-# ---------------------------------------------------------------------------
-
 def annualized_sharpe(
-    returns: pd.Series,
-    risk_free_rate: float = 0.0,
-    periods_per_year: int = 252,
-) -> float:
+    returns,
+    risk_free_rate=0.0,
+    periods_per_year=252,
+):
     returns = returns.dropna()
 
     if len(returns) < 2:
@@ -779,21 +805,20 @@ def annualized_sharpe(
 
     volatility = excess_returns.std(ddof=1)
 
-    if volatility == 0:
+    if pd.isna(volatility) or volatility == 0:
         return np.nan
 
-    return (
+    return float(
         excess_returns.mean()
         / volatility
         * np.sqrt(periods_per_year)
     )
 
 
-def rolling_sharpe(
-    returns: pd.Series,
-    window: int,
-    risk_free_rate: float = 0.0,
-) -> pd.Series:
+def rolling_sharpe(returns, window, risk_free_rate=0.0):
+    if returns.empty:
+        return pd.Series(dtype=float)
+
     return returns.rolling(window).apply(
         lambda values: annualized_sharpe(
             pd.Series(values),
@@ -803,61 +828,61 @@ def rolling_sharpe(
     )
 
 
-def maximum_drawdown(nav: pd.Series) -> float:
+def maximum_drawdown(nav):
     if nav.empty:
         return np.nan
 
     running_max = nav.cummax()
     drawdown = nav / running_max - 1
 
-    return drawdown.min()
+    return float(drawdown.min())
 
 
-def calculate_performance(
-    returns: pd.Series,
-    nav: pd.Series,
-    config: dict,
-) -> dict:
+def calculate_performance(returns, nav, config):
     risk_free_rate = config["backtest"]["risk_free_rate_annual"]
 
-    if returns.empty:
+    if returns.empty or nav.empty:
         return {}
+
+    rolling_60 = rolling_sharpe(
+        returns,
+        window=60,
+        risk_free_rate=risk_free_rate,
+    )
+
+    rolling_126 = rolling_sharpe(
+        returns,
+        window=126,
+        risk_free_rate=risk_free_rate,
+    )
+
+    rolling_252 = rolling_sharpe(
+        returns,
+        window=252,
+        risk_free_rate=risk_free_rate,
+    )
 
     return {
         "full_period_sharpe": annualized_sharpe(
             returns,
             risk_free_rate=risk_free_rate,
         ),
-        "rolling_sharpe_60d": rolling_sharpe(
-            returns,
-            window=60,
-            risk_free_rate=risk_free_rate,
-        ).iloc[-1],
-        "rolling_sharpe_126d": rolling_sharpe(
-            returns,
-            window=126,
-            risk_free_rate=risk_free_rate,
-        ).iloc[-1],
-        "rolling_sharpe_252d": rolling_sharpe(
-            returns,
-            window=252,
-            risk_free_rate=risk_free_rate,
-        ).iloc[-1],
-        "annualized_return": (
-            (1 + returns.mean()) ** 252 - 1
+        "rolling_sharpe_60d": (
+            rolling_60.iloc[-1] if not rolling_60.empty else np.nan
         ),
-        "annualized_volatility": (
-            returns.std(ddof=1) * np.sqrt(252)
+        "rolling_sharpe_126d": (
+            rolling_126.iloc[-1] if not rolling_126.empty else np.nan
         ),
+        "rolling_sharpe_252d": (
+            rolling_252.iloc[-1] if not rolling_252.empty else np.nan
+        ),
+        "annualized_return": (1 + returns.mean()) ** 252 - 1,
+        "annualized_volatility": returns.std(ddof=1) * np.sqrt(252),
         "maximum_drawdown": maximum_drawdown(nav),
-        "win_rate": (returns > 0).mean(),
-        "total_return": nav.iloc[-1] / config["paper_nav"] - 1,
+        "win_rate": float((returns > 0).mean()),
+        "total_return": float(nav.iloc[-1] / config["paper_nav"] - 1),
     }
 
-
-# ---------------------------------------------------------------------------
-# Main Stage 2 workflow
-# ---------------------------------------------------------------------------
 
 def main():
     config = load_config()
@@ -878,7 +903,6 @@ def main():
         logger.error(
             "At least two tickers with valid price data are required"
         )
-
         return
 
     candidates = generate_pair_candidates(
@@ -901,7 +925,9 @@ def main():
                 "kpss_p_value": candidate.kpss_p_value,
                 "half_life_days": candidate.half_life_days,
                 "spread_mean": candidate.spread_mean,
-                "spread_standard_deviation": candidate.spread_standard_deviation,
+                "spread_standard_deviation": (
+                    candidate.spread_standard_deviation
+                ),
                 "current_z_score": candidate.current_z_score,
                 "passed_filters": candidate.passed_filters,
                 "rejection_reasons": "; ".join(
@@ -942,6 +968,9 @@ def main():
             second_prices=price_data[candidate.short_ticker],
         )
 
+        if result["returns"].empty:
+            continue
+
         performance = calculate_performance(
             returns=result["returns"],
             nav=result["nav"],
@@ -959,7 +988,9 @@ def main():
 
         result["returns"].to_csv(returns_path)
         result["nav"].to_csv(nav_path)
-        result["trades"].to_csv(trades_path, index=False)
+
+        if not result["trades"].empty:
+            result["trades"].to_csv(trades_path, index=False)
 
         backtest_results.append(
             {
@@ -977,6 +1008,11 @@ def main():
 
     if not backtest_dataframe.empty:
         backtest_dataframe.to_csv(backtest_path, index=False)
+    else:
+        logger.warning(
+            "No pairs passed the Stage 2 filters. "
+            "This is a valid research outcome."
+        )
 
     logger.info(f"Backtest results saved to {backtest_path}")
     logger.info("Stage 2 complete")
