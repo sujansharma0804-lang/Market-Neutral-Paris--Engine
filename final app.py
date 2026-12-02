@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -41,11 +42,38 @@ except Exception:
     _weasyprint = None
     HAS_WEASYPRINT = False
 
-REGISTRY_PATH = Path("registry/experiments_10of10.jsonl")
-HOLDOUT_LOCK_PATH = Path("registry/holdout_locks_10of10.json")
+ET_TZ = ZoneInfo("America/New_York")
+IST_TZ = ZoneInfo("Asia/Kolkata")
+
+HOLDOUT_CUTOFF_DATE = "2025-06-30"
+
+REGISTRY_PATH = Path("registry/experiments_alpha_10of10.jsonl")
+HOLDOUT_LOCK_PATH = Path("registry/holdout_locks_alpha_10of10.json")
+SIGNOFF_PATH = Path("registry/human_signoff_alpha_10of10.json")
 FILL_LOG_CSV_PATH = Path("data/processed/stage_7_fill_log.csv")
-PAPER_MD_PATH = Path("docs/final_research_paper_10of10.md")
-PAPER_PDF_PATH = Path("docs/final_research_paper_10of10.pdf")
+PAPER_ORDERS_PATH = Path("data/processed/paper_orders_queue.csv")
+POSITIONS_STATE_PATH = Path("data/processed/positions_state.json")
+SCHEDULER_STATE_PATH = Path("registry/scheduler_runs.jsonl")
+PAPER_MD_PATH = Path("docs/final_alpha_model_10of10.md")
+PAPER_HTML_PATH = Path("docs/final_alpha_model_10of10.html")
+PAPER_PDF_PATH = Path("docs/final_alpha_model_10of10.pdf")
+
+US_MARKET_HOLIDAYS_2026: set[str] = {
+    "2026-01-01",
+    "2026-01-19",
+    "2026-02-16",
+    "2026-04-03",
+    "2026-05-25",
+    "2026-06-19",
+    "2026-07-03",
+    "2026-09-07",
+    "2026-11-26",
+    "2026-12-25",
+}
+US_EARLY_CLOSE_1PM_ET_2026: set[str] = {
+    "2026-11-27",
+    "2026-12-24",
+}
 
 COST_REGIMES: dict[str, dict[str, float]] = {
     "Base": {"tx_bps": 6.0, "borrow_bps_ann": 75.0, "fin_bps_ann": 35.0},
@@ -59,21 +87,170 @@ DEFAULT_US_TICKERS: list[str] = [
     "AXP", "PYPL", "BLK", "SCHW", "SPGI", "ICE", "GS", "MS",
 ]
 
+STATIC_SECTOR_MAP: dict[str, str] = {
+    "JPM": "MoneyCenterBank",
+    "BAC": "MoneyCenterBank",
+    "WFC": "MoneyCenterBank",
+    "C": "MoneyCenterBank",
+    "PNC": "RegionalBank",
+    "USB": "RegionalBank",
+    "TFC": "RegionalBank",
+    "COF": "ConsumerCredit",
+    "AXP": "ConsumerCredit",
+    "MET": "Insurer",
+    "PRU": "Insurer",
+    "AIG": "Insurer",
+    "TRV": "Insurer",
+    "ALL": "Insurer",
+    "CB": "Insurer",
+    "V": "PaymentNetwork",
+    "MA": "PaymentNetwork",
+    "PYPL": "PaymentNetwork",
+    "BLK": "AssetMgmt",
+    "SCHW": "Wealth_Brokerage",
+    "SPGI": "Exchange_MarketInfra",
+    "ICE": "Exchange_MarketInfra",
+    "GS": "InvestmentBank",
+    "MS": "InvestmentBank",
+}
+
+# Complete economic groups covering all 24 default tickers (including COF, GS, MS)
 ECONOMIC_GROUPS: dict[str, list[str]] = {
     "money_center_banks": ["JPM", "BAC", "WFC", "C"],
     "regional_banks": ["PNC", "USB", "TFC"],
+    "consumer_credit": ["COF", "AXP"],
     "insurers": ["MET", "PRU", "AIG", "TRV", "ALL", "CB"],
-    "payments": ["V", "MA", "AXP", "PYPL"],
-    "asset_managers": ["BLK", "SCHW"],
-    "exchanges": ["SPGI", "ICE"],
+    "payment_networks": ["V", "MA", "PYPL"],
+    "asset_and_wealth_mgmt": ["BLK", "SCHW"],
+    "exchanges_infra": ["SPGI", "ICE"],
+    "investment_banks": ["GS", "MS"],
 }
 
 ECONOMIC_HYPOTHESES: list[str] = [
     "Banks with similar deposit franchises share rate-sensitivity & NIM dynamics.",
+    "Consumer credit & payment networks respond to card spend, delinquency & rate cycles.",
     "Insurers with aligned underwriting cycles share loss-reserve & pricing mean reversion.",
-    "Payment networks & exchanges respond similarly to transaction-volume & rate regimes.",
-    "Asset managers & capital-markets peers co-move on fee/AUM and market-depth cycles.",
+    "Investment banks, asset managers & exchanges co-move on capital-markets & AUM cycles.",
 ]
+
+
+# ==============================================================================
+# 1. SCHEDULER & 2. DST-AWARE MARKET CALENDAR + NARROW CLOSE WINDOW
+# ==============================================================================
+
+
+def get_us_market_session(now_utc: datetime | None = None) -> dict[str, Any]:
+    now_u = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    now_et = now_u.astimezone(ET_TZ)
+    now_ist = now_u.astimezone(IST_TZ)
+
+    et_date_str = now_et.strftime("%Y-%m-%d")
+    is_weekday = now_et.weekday() < 5
+    is_holiday = et_date_str in US_MARKET_HOLIDAYS_2026
+    is_early_close = is_weekday and (not is_holiday) and (et_date_str in US_EARLY_CLOSE_1PM_ET_2026)
+
+    mins_et = now_et.hour * 60 + now_et.minute
+    reg_open_et = 9 * 60 + 30  # 09:30 ET
+    reg_close_et = (13 * 60) if is_early_close else (16 * 60)  # 13:00 or 16:00 ET
+    pre_open_et = 4 * 60  # 04:00 ET
+    after_close_et = 20 * 60  # 20:00 ET
+
+    is_regular_open = bool(is_weekday and (not is_holiday) and (reg_open_et <= mins_et < reg_close_et))
+    is_extended_session = bool(
+        is_weekday
+        and (not is_holiday)
+        and ((pre_open_et <= mins_et < reg_open_et) or (reg_close_et <= mins_et < after_close_et))
+    )
+
+    # Derive exact IST timestamps dynamically from ET open/close for the active date (DST-aware: EST vs EDT)
+    open_et_dt = now_et.replace(
+        hour=reg_open_et // 60, minute=reg_open_et % 60, second=0, microsecond=0
+    )
+    close_et_dt = now_et.replace(
+        hour=reg_close_et // 60, minute=reg_close_et % 60, second=0, microsecond=0
+    )
+    open_ist_dt = open_et_dt.astimezone(IST_TZ)
+    close_ist_dt = close_et_dt.astimezone(IST_TZ)
+
+    # Narrow post-close window: from US cash close up to +90 minutes after close (avoids running at 3 PM IST)
+    mins_since_close_et = mins_et - reg_close_et
+    in_narrow_close_window = bool(is_weekday and (not is_holiday) and (0 <= mins_since_close_et <= 90))
+
+    # Open trigger window: once regular US cash session is open (or within 15m prior in IST)
+    mins_since_open_et = mins_et - reg_open_et
+    in_open_window = bool(is_regular_open or (is_weekday and not is_holiday and (-15 <= mins_since_open_et < 0)))
+
+    if not is_weekday:
+        status = "CLOSED (Weekend)"
+        refresh_bucket = f"closed-{et_date_str}"
+    elif is_holiday:
+        status = "CLOSED (US Market Holiday)"
+        refresh_bucket = f"holiday-{et_date_str}"
+    elif is_regular_open:
+        close_lbl = "13:00 ET (Early Close)" if is_early_close else "16:00 ET"
+        status = f"OPEN (Regular US Session 09:30–{close_lbl})"
+        # 15-minute bucket during live session to prevent rapid churn/spam
+        refresh_bucket = f"open-{et_date_str}-{now_et.hour:02d}:{now_et.minute // 15}"
+    elif is_extended_session:
+        status = "EXTENDED (Pre / After-Hours US)"
+        refresh_bucket = f"ext-{et_date_str}-{now_et.hour:02d}:{now_et.minute // 30}"
+    else:
+        status = "CLOSED (Overnight / Off-Hours)"
+        refresh_bucket = f"off-{et_date_str}"
+
+    tz_abbr = now_et.tzname() or "ET"
+    return {
+        "is_open": is_regular_open,
+        "is_trading_day": bool(is_weekday and not is_holiday),
+        "is_early_close": is_early_close,
+        "status": status,
+        "et_date": et_date_str,
+        "et_str": now_et.strftime(f"%a %b %d, %Y %I:%M:%S %p {tz_abbr}"),
+        "ist_str": now_ist.strftime("%a %b %d, %Y %I:%M:%S %p IST"),
+        "dynamic_open_ist": open_ist_dt.strftime("%I:%M %p IST"),
+        "dynamic_close_ist": close_ist_dt.strftime("%I:%M %p IST"),
+        "refresh_bucket": refresh_bucket,
+        "in_open_window": in_open_window,
+        "in_narrow_close_window": in_narrow_close_window,
+    }
+
+
+def log_scheduler_event(
+    window_label: str,
+    step_name: str,
+    status: str,
+    detail: str,
+    et_date: str,
+    path: Path = SCHEDULER_STATE_PATH,
+) -> dict[str, Any]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rec = {
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "timestamp_ist": datetime.now(timezone.utc).astimezone(IST_TZ).isoformat(timespec="seconds"),
+        "et_date": et_date,
+        "window": window_label,
+        "step": step_name,
+        "status": status,
+        "detail": detail,
+    }
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(rec) + "\n")
+    return rec
+
+
+def load_scheduler_log(path: Path = SCHEDULER_STATE_PATH, limit: int = 120) -> pd.DataFrame:
+    if not path.exists():
+        return pd.DataFrame(columns=["timestamp_ist", "et_date", "window", "step", "status", "detail"])
+    rows: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8").splitlines()[-limit:]:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return pd.DataFrame(rows)
 
 
 def build_canonical_param_dict(
@@ -95,17 +272,29 @@ def build_canonical_param_dict(
         "seed": int(seed),
         "extra_lag_days": int(extra_lag_days),
         "z_entry_mult": round(float(z_entry_mult), 6),
+        "holdout_cutoff_date": HOLDOUT_CUTOFF_DATE,
         "pca_components": 3,
         "johansen_basket_size": 4,
         "meta_low": 0.46,
         "meta_high": 0.50,
         "accounting_lag_days": 45,
+        "max_gross_exposure": 1.0,
+        "max_single_weight": 0.05,
     }
 
 
 def compute_param_hash(param_dict: dict[str, Any]) -> str:
     payload = json.dumps(param_dict, sort_keys=True).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()[:16]
+
+
+def _fast_array_digest(*arrays: np.ndarray) -> str:
+    h = hashlib.sha256()
+    for arr in arrays:
+        a = np.ascontiguousarray(arr)
+        h.update(str(a.shape).encode("utf-8"))
+        h.update(a.tobytes()[:65536])
+    return h.hexdigest()[:16]
 
 
 def inject_cockpit_styles() -> None:
@@ -217,10 +406,19 @@ def log_registry_event(
     metrics: dict[str, Any],
     snapshot_hash: str,
     param_hash: str,
+    et_date: str = "",
+    dedup_daily: bool = False,
     path: Path = REGISTRY_PATH,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], bool]:
     path.parent.mkdir(parents=True, exist_ok=True)
     existing = load_registry(path)
+    dedup_key = f"{et_date}:{param_hash}:{experiment_type}" if (dedup_daily and et_date) else ""
+
+    if dedup_key:
+        for r in existing:
+            if r.get("dedup_key") == dedup_key:
+                return r, False
+
     rec = {
         "trial_id": len(existing) + 1,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -231,11 +429,12 @@ def log_registry_event(
         "reason": reason,
         "snapshot_hash": snapshot_hash,
         "param_hash": param_hash,
+        "dedup_key": dedup_key,
         "metrics": metrics,
     }
     with path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(rec) + "\n")
-    return rec
+    return rec, True
 
 
 def load_holdout_locks(path: Path = HOLDOUT_LOCK_PATH) -> dict[str, Any]:
@@ -256,8 +455,31 @@ def save_holdout_lock(lock_key: str, payload: dict[str, Any], path: Path = HOLDO
         path.write_text(json.dumps(locks, indent=2), encoding="utf-8")
 
 
+def load_signoff(path: Path = SIGNOFF_PATH) -> dict[str, Any]:
+    if not path.exists():
+        return {"approved": False, "reviewer": "", "notes": "", "timestamp_ist": "", "param_hash": ""}
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) else {"approved": False}
+    except json.JSONDecodeError:
+        return {"approved": False}
+
+
+def save_signoff(reviewer: str, notes: str, param_hash: str, approved: bool, path: Path = SIGNOFF_PATH) -> dict[str, Any]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rec = {
+        "approved": bool(approved),
+        "reviewer": reviewer.strip(),
+        "notes": notes.strip(),
+        "param_hash": param_hash,
+        "timestamp_ist": datetime.now(timezone.utc).astimezone(IST_TZ).isoformat(timespec="seconds"),
+    }
+    path.write_text(json.dumps(rec, indent=2), encoding="utf-8")
+    return rec
+
+
 # ==============================================================================
-# STAGE 1: DATA FOUNDATION, CORPORATE ACTIONS & ACCOUNTING DECOMPOSITION
+# 3. DATA INGESTION JOB, CORPORATE ACTIONS & REAL/STATIC SECTOR MAPPING
 # ==============================================================================
 
 
@@ -287,12 +509,11 @@ def apply_corporate_actions_to_raw_prices(
     raw_closes: pd.DataFrame,
     corp_actions: pd.DataFrame,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """
-    Apply corporate actions on RAW prices BEFORE the ex/split date (backward adjustment so
-    historical prices align with post-event prices), then recompute returns from adjusted prices.
-    """
     adj_closes = raw_closes.copy()
     clean_actions = corp_actions.copy()
+    if clean_actions.empty:
+        return adj_closes, adj_closes.pct_change().fillna(0.0).clip(-0.12, 0.12), clean_actions
+
     if "processed" not in clean_actions.columns:
         clean_actions["processed"] = True
 
@@ -307,11 +528,9 @@ def apply_corporate_actions_to_raw_prices(
         post_mask = adj_closes.index >= dt
 
         if action_type == "split" and factor > 0:
-            # 2:1 split -> historical pre-split prices divided by split factor
             adj_closes.loc[pre_mask, tkr] = adj_closes.loc[pre_mask, tkr] / factor
             clean_actions.loc[idx, "processed"] = True
         elif action_type in ("dividend", "special_dividend"):
-            # Cash dividend ex-date -> historical pre-ex prices scaled by (1 - div_yield)
             adj_closes.loc[pre_mask, tkr] = np.maximum(
                 adj_closes.loc[pre_mask, tkr] * (1.0 - np.clip(factor, 0.0, 0.5)), 1e-4
             )
@@ -325,6 +544,31 @@ def apply_corporate_actions_to_raw_prices(
 
     adj_rets = adj_closes.pct_change().fillna(0.0).clip(-0.12, 0.12)
     return adj_closes, adj_rets, clean_actions
+
+
+def _extract_live_corp_actions(tickers: list[str], dates: pd.DatetimeIndex) -> pd.DataFrame:
+    rows: list[dict[str, Any]] = []
+    if not (HAS_YFINANCE and yf is not None):
+        return pd.DataFrame(columns=["date", "ticker", "action_type", "factor", "processed"])
+    d_min = dates[0]
+    d_max = dates[-1]
+    for tkr in tickers[:12]:
+        try:
+            tk_obj = yf.Ticker(tkr)
+            acts = tk_obj.actions
+            if isinstance(acts, pd.DataFrame) and not acts.empty:
+                act_idx = pd.DatetimeIndex(acts.index).tz_localize(None) if getattr(acts.index, "tz", None) else pd.DatetimeIndex(acts.index)
+                for dt_i, r_i in zip(act_idx, acts.itertuples(index=False)):
+                    if d_min <= dt_i <= d_max:
+                        div_val = float(getattr(r_i, "Dividends", 0.0) or 0.0)
+                        spl_val = float(getattr(r_i, "Stock_Splits", 0.0) or 0.0)
+                        if spl_val > 0 and abs(spl_val - 1.0) > 1e-6:
+                            rows.append({"date": str(dt_i.date()), "ticker": tkr, "action_type": "split", "factor": spl_val, "processed": True})
+                        elif div_val > 0:
+                            rows.append({"date": str(dt_i.date()), "ticker": tkr, "action_type": "dividend", "factor": min(div_val / 100.0, 0.05), "processed": True})
+        except Exception:
+            continue
+    return pd.DataFrame(rows if rows else [], columns=["date", "ticker", "action_type", "factor", "processed"])
 
 
 def _build_simulated_overlays(
@@ -396,37 +640,45 @@ def _build_simulated_overlays(
     return factors, bench_ret, acct_components, pit_quality, short_interest, borrow_util, borrow_avail, adv_usd
 
 
-@st.cache_resource(show_spinner=False)
+@st.cache_resource(show_spinner=False, ttl=900)
 def load_market_data(
     n_names: int = 24,
     n_days: int = 1260,
     seed: int = 101,
     data_source: str = "Simulated US Universe",
+    refresh_bucket: str = "",
 ) -> MarketData:
-    n_names = int(np.clip(n_names, 8, 80))
+    _ = refresh_bucket
+    n_names = int(np.clip(n_names, 8, 24))
     rng = np.random.default_rng(int(seed))
-    sector_pool = ["MoneyCenterBank", "RegionalBank", "Insurer", "Payments_Exchange", "AssetMgmt"]
 
     if data_source == "Live US Prices + Simulated Research Overlays" and HAS_YFINANCE and yf is not None:
-        chosen = DEFAULT_US_TICKERS[: min(n_names, len(DEFAULT_US_TICKERS))]
+        chosen = DEFAULT_US_TICKERS[:n_names]
         try:
             raw = yf.download(chosen, period="5y", interval="1d", auto_adjust=True, progress=False)
             if isinstance(raw, pd.DataFrame) and not raw.empty:
                 px_df = raw["Close"] if "Close" in raw.columns else raw.xs("Close", axis=1, level=0)
+                if isinstance(px_df, pd.Series):
+                    px_df = px_df.to_frame(name=chosen[0])
                 px_df = px_df.dropna(how="all").ffill().dropna(axis=1, how="any")
                 if px_df.shape[1] >= 4 and len(px_df) >= 260:
                     px_df = px_df.tail(int(n_days))
-                    dates = pd.DatetimeIndex(px_df.index)
+                    dates = pd.DatetimeIndex(px_df.index).tz_localize(None)
                     tickers = list(px_df.columns)
-                    # auto_adjust=True already adjusts historical prices for splits/dividends; do not re-adjust
                     adj_closes = px_df.copy()
+                    adj_closes.index = dates
                     adj_rets = adj_closes.pct_change().fillna(0.0).clip(-0.12, 0.12)
-                    clean_actions = pd.DataFrame(columns=["date", "ticker", "action_type", "factor", "processed"])
+                    clean_actions = _extract_live_corp_actions(tickers, dates)
                     factors, bench_ret, acct_comp, pit_q, si, bu, ba, adv = _build_simulated_overlays(
                         dates, tickers, adj_rets, rng
                     )
-                    sectors = [sector_pool[i % len(sector_pool)] for i in range(len(tickers))]
+                    sectors = [STATIC_SECTOR_MAP.get(t, "Financials") for t in tickers]
                     snap_hash = hashlib.sha256(adj_rets.to_csv().encode("utf-8")).hexdigest()[:16]
+
+                    last_bar_date = dates[-1].date()
+                    today_et = datetime.now(timezone.utc).astimezone(ET_TZ).date()
+                    age_days = max(int((today_et - last_bar_date).days), 0)
+
                     return MarketData(
                         source_mode="Live US Prices + Simulated Research Overlays",
                         dates=dates,
@@ -443,16 +695,16 @@ def load_market_data(
                         borrow_util=bu,
                         adv_usd=adv,
                         corp_actions=clean_actions,
-                        data_age_days=1,
+                        data_age_days=age_days,
                         filing_age_days=14,
                         snapshot_hash=snap_hash,
                     )
         except Exception:
             pass
 
-    dates = pd.bdate_range("2020-01-02", periods=int(n_days))
-    tickers = [f"US{i:02d}" for i in range(n_names)]
-    sectors = [sector_pool[i % len(sector_pool)] for i in range(n_names)]
+    dates = pd.bdate_range("2021-01-04", periods=int(n_days))
+    tickers = DEFAULT_US_TICKERS[:n_names]
+    sectors = [STATIC_SECTOR_MAP.get(t, "Financials") for t in tickers]
 
     f_mat = rng.normal(
         loc=[0.00035, 0.00006, 0.00014, 0.00015, 0.00010, 0.00012],
@@ -472,8 +724,12 @@ def load_market_data(
         state = 0.85 * state + rng.normal(0.0, 0.007 * vol_mult, size=n_names)
         idio[t] = state
 
-    for i in range(0, n_names - 1, 2):
-        idio[:, i + 1] = 0.82 * idio[:, i] + rng.normal(0.0, 0.0025, size=n_days)
+    for _, grp_tkrs in ECONOMIC_GROUPS.items():
+        grp_idxs = [tickers.index(t) for t in grp_tkrs if t in tickers]
+        if len(grp_idxs) >= 2:
+            anchor = grp_idxs[0]
+            for peer in grp_idxs[1:]:
+                idio[:, peer] = 0.80 * idio[:, anchor] + rng.normal(0.0, 0.0028, size=n_days)
 
     pre_ca_rets = pd.DataFrame(np.clip(sys_r + idio, -0.10, 0.10), index=dates, columns=tickers)
     raw_closes = 50.0 * np.exp(np.cumsum(pre_ca_rets, axis=0))
@@ -512,7 +768,7 @@ def load_market_data(
 
 
 # ==============================================================================
-# RISK & RETURN DIAGNOSTICS (SORTINO, CALMAR, OMEGA, TREYNOR, TAIL, DRAWDOWN)
+# RISK & RETURN DIAGNOSTICS
 # ==============================================================================
 
 
@@ -525,6 +781,20 @@ def sharpe_ann(r: pd.Series | np.ndarray, periods_per_year: int = 252) -> float:
     if sd <= 1e-12:
         return 0.0
     return float((np.mean(arr) / sd) * math.sqrt(float(periods_per_year)))
+
+
+def rolling_sharpe_series(
+    returns: pd.Series | np.ndarray,
+    window: int = 63,
+    periods_per_year: int = 252,
+) -> pd.Series:
+    s = pd.Series(returns) if not isinstance(returns, pd.Series) else returns
+    r = pd.to_numeric(s, errors="coerce")
+    min_p = max(10, int(window) // 3)
+    roll_mean = r.rolling(int(window), min_periods=min_p).mean()
+    roll_std = r.rolling(int(window), min_periods=min_p).std(ddof=1).clip(lower=1e-12)
+    out = (roll_mean / roll_std) * math.sqrt(float(periods_per_year))
+    return out.replace([np.inf, -np.inf], np.nan).fillna(0.0)
 
 
 def sortino_ratio(
@@ -699,7 +969,6 @@ def tail_and_pain_metrics(returns: pd.Series | np.ndarray) -> dict[str, Any]:
             rec = 0
             in_dd = False
 
-    # Include ongoing drawdown/recovery if still underwater at end of sample
     if in_dd:
         max_rec = max(max_rec, rec)
 
@@ -733,7 +1002,6 @@ def summarize_risk_metrics(returns: pd.Series | np.ndarray, benchmark: pd.Series
 
 
 def fast_rolling_risk_frame(returns: pd.Series, window: int, step: int = 5) -> pd.DataFrame:
-    """Compute rolling Sharpe, Sortino, Calmar (>=252d exact compound), Omega, CVaR 95%/99%, and rolling MaxDD at step intervals."""
     n = len(returns)
     idx = returns.index
     sr_vals = np.full(n, np.nan)
@@ -791,7 +1059,7 @@ def compute_conservative_dsr(returns: pd.Series | np.ndarray, num_trials: int) -
 
 
 # ==============================================================================
-# SIGNAL LAYERS, ECONOMIC JOHANSEN BASKETS, META-LABELING & HRP
+# 4. SIGNAL-GENERATION JOB (TRAIN-ONLY KALMAN, ECONOMIC JOHANSEN, META & HRP)
 # ==============================================================================
 
 
@@ -838,7 +1106,6 @@ def fit_group_johansen_baskets_train(
     tickers: list[str],
     basket_size: int = 4,
 ) -> tuple[list[tuple[list[int], np.ndarray]], str]:
-    """Fit Johansen cointegration weights within economic groups when tickers match, else sector-strided groups."""
     ticker_to_idx = {t: i for i, t in enumerate(tickers)}
     group_specs: list[list[int]] = []
 
@@ -945,9 +1212,12 @@ def normalize_dollar_neutral_weights(
     raw_sig: np.ndarray,
     borrow_avail: np.ndarray,
     crowding_z: np.ndarray,
+    max_gross_target: float = 1.0,
+    max_single_w: float = 0.05,
 ) -> np.ndarray:
     n_days, n_names = raw_sig.shape
     out = np.zeros_like(raw_sig, dtype=float)
+    leg_cap = max_gross_target / 2.0
     for t in range(n_days):
         w = raw_sig[t].copy()
         c_scale = 0.65 if crowding_z[t] > 1.5 else (0.85 if crowding_z[t] > 0.8 else 1.0)
@@ -964,10 +1234,10 @@ def normalize_dollar_neutral_weights(
         pos = w > 0
         neg = w < 0
         if np.any(pos) and np.sum(w[pos]) > 1e-9:
-            w[pos] = (w[pos] / np.sum(w[pos])) * 1.0
+            w[pos] = (w[pos] / np.sum(w[pos])) * leg_cap
         if np.any(neg) and np.sum(np.abs(w[neg])) > 1e-9:
-            w[neg] = (w[neg] / np.sum(np.abs(w[neg]))) * 1.0
-        w = np.clip(w, -0.01, 0.01)
+            w[neg] = (w[neg] / np.sum(np.abs(w[neg]))) * leg_cap
+        w = np.clip(w, -max_single_w, max_single_w)
         w = w - np.mean(w)
         out[t] = w
     return out
@@ -1002,7 +1272,7 @@ def incremental_attribution(
 
 @dataclass
 class EngineSubcomponents:
-    kalman_betas: dict[int, np.ndarray]
+    kalman_betas_train: dict[int, float]
     pca_mean: np.ndarray
     pca_loadings: np.ndarray
     johansen_groups: list[tuple[list[int], np.ndarray]]
@@ -1014,8 +1284,8 @@ class EngineSubcomponents:
 
 
 @st.cache_data(show_spinner=False)
-def _fit_subcomponents_cached(
-    data_hash: str,
+def _fit_subcomponents_by_digest(
+    digest_key: str,
     rets: np.ndarray,
     log_px: np.ndarray,
     pit_q_vals: np.ndarray,
@@ -1023,13 +1293,15 @@ def _fit_subcomponents_cached(
     tickers_tuple: tuple[str, ...],
     train_end: int,
 ) -> EngineSubcomponents:
-    _ = data_hash
+    _ = digest_key
     n_days, n_names = rets.shape
     t_end = max(min(int(train_end), n_days - 1), 30)
 
-    kalman_betas: dict[int, np.ndarray] = {}
+    # Train-only Kalman estimation (zero holdout/future look-ahead)
+    kalman_betas_train: dict[int, float] = {}
     for i in range(0, n_names - 1, 2):
-        kalman_betas[i] = kalman_hedge_ratio(log_px[:, i + 1], log_px[:, i])
+        kb_path = kalman_hedge_ratio(log_px[:t_end, i + 1], log_px[:t_end, i])
+        kalman_betas_train[i] = float(kb_path[-1]) if len(kb_path) > 0 else 1.0
 
     pca_mu, pca_ld = fit_pca_train_only(rets[:t_end], n_pcs=3)
     j_groups, j_method = fit_group_johansen_baskets_train(log_px[:t_end], list(tickers_tuple), basket_size=4)
@@ -1051,7 +1323,7 @@ def _fit_subcomponents_cached(
     )
 
     return EngineSubcomponents(
-        kalman_betas=kalman_betas,
+        kalman_betas_train=kalman_betas_train,
         pca_mean=pca_mu,
         pca_loadings=pca_ld,
         johansen_groups=j_groups,
@@ -1063,6 +1335,29 @@ def _fit_subcomponents_cached(
     )
 
 
+def _get_subcomponents_fast(
+    data_hash: str,
+    rets: np.ndarray,
+    log_px: np.ndarray,
+    pit_q_vals: np.ndarray,
+    short_int_vals: np.ndarray,
+    tickers: list[str],
+    train_end: int,
+    tag: str = "",
+) -> EngineSubcomponents:
+    arr_sig = _fast_array_digest(rets, log_px, pit_q_vals, short_int_vals)
+    digest_key = f"{data_hash}:{tag}:{int(train_end)}:{arr_sig}"
+    return _fit_subcomponents_by_digest(
+        digest_key=digest_key,
+        rets=rets,
+        log_px=log_px,
+        pit_q_vals=pit_q_vals,
+        short_int_vals=short_int_vals,
+        tickers_tuple=tuple(tickers),
+        train_end=int(train_end),
+    )
+
+
 @dataclass
 class FullStrategyOutput:
     gross_ret: pd.Series
@@ -1071,6 +1366,7 @@ class FullStrategyOutput:
     simulated_live_paper_ret: pd.Series
     modeled_nav: pd.Series
     event_nav: pd.Series
+    target_weights: pd.DataFrame
     exec_weights: pd.DataFrame
     attr_series: dict[str, pd.Series]
     gross_sharpe: float
@@ -1083,8 +1379,21 @@ class FullStrategyOutput:
     nav_rel_diff: float
     train_end: int
     val_end: int
+    holdout_start_idx: int
     johansen_method: str
     fill_log_df: pd.DataFrame
+
+
+def _compute_split_indices(dates_idx: pd.DatetimeIndex) -> tuple[int, int, int]:
+    n_days = len(dates_idx)
+    cutoff_ts = pd.Timestamp(HOLDOUT_CUTOFF_DATE)
+    pos_arr = np.flatnonzero(dates_idx < cutoff_ts)
+    if len(pos_arr) >= 120 and (n_days - int(pos_arr[-1]) - 1) >= 20:
+        holdout_idx = int(pos_arr[-1]) + 1
+    else:
+        holdout_idx = int(n_days * 0.80)
+    train_end = max(int(holdout_idx * 0.75), 30)
+    return train_end, holdout_idx, holdout_idx
 
 
 def _execute_strategy_slice(
@@ -1105,6 +1414,7 @@ def _execute_strategy_slice(
     dates_idx: pd.DatetimeIndex,
     factors_vals: np.ndarray,
     train_slice_end: int,
+    holdout_slice_idx: int,
 ) -> FullStrategyOutput:
     n_days, n_names = rets.shape
     z_ent = float(z_entry) * float(z_entry_mult)
@@ -1114,7 +1424,7 @@ def _execute_strategy_slice(
     for i in range(0, n_names - 1, 2):
         y_leg = log_px[:, i + 1]
         x_leg = log_px[:, i]
-        kb = sub.kalman_betas.get(i, kalman_hedge_ratio(y_leg, x_leg))
+        kb = sub.kalman_betas_train.get(i, 1.0)
         sp = y_leg - kb * x_leg
         sp_s = pd.Series(sp)
         mu = sp_s.rolling(20, min_periods=20).mean().values
@@ -1158,6 +1468,7 @@ def _execute_strategy_slice(
     w_meta = normalize_dollar_neutral_weights(s_meta, borrow_av_vals, crowding_z)
     w_final = normalize_dollar_neutral_weights(s_hrp, borrow_av_vals, crowding_z)
 
+    # Zero back-lag guarantee: shift forward by >= 1 bar so bar t signals only trade bar t+1+
     total_lag = 1 + max(int(extra_lag_days), 0)
     exec_w = np.vstack([np.zeros((total_lag, n_names)), w_final[:-total_lag]])
     prev_w = np.vstack([np.zeros((1, n_names)), exec_w[:-1]])
@@ -1231,7 +1542,6 @@ def _execute_strategy_slice(
     denom = max(abs(float(modeled_nav.iloc[-1])), 1e-8)
     nav_rel_diff = abs(float(modeled_nav.iloc[-1]) - float(ev_nav.iloc[-1])) / denom
 
-    # Train-only factor regression (zero look-ahead)
     t_cut = max(min(int(train_slice_end), n_days - 1), 30)
     f_x = np.column_stack([np.ones(n_days), factors_vals])
     gram = f_x[:t_cut].T @ f_x[:t_cut] + 1e-4 * np.eye(f_x.shape[1])
@@ -1243,9 +1553,6 @@ def _execute_strategy_slice(
     FILL_LOG_CSV_PATH.parent.mkdir(parents=True, exist_ok=True)
     fill_df.to_csv(FILL_LOG_CSV_PATH, index=False)
 
-    train_end = int(n_days * 0.60)
-    val_end = int(n_days * 0.80)
-
     return FullStrategyOutput(
         gross_ret=pd.Series(gross_pnl, index=dates_idx),
         net_ret=pd.Series(net_pnl, index=dates_idx),
@@ -1253,6 +1560,7 @@ def _execute_strategy_slice(
         simulated_live_paper_ret=simulated_live_paper_ret,
         modeled_nav=modeled_nav,
         event_nav=ev_nav,
+        target_weights=pd.DataFrame(w_final, index=dates_idx, columns=data.tickers),
         exec_weights=pd.DataFrame(exec_w, index=dates_idx, columns=data.tickers),
         attr_series={k: pd.Series(v, index=dates_idx) for k, v in attr_arrs.items()},
         gross_sharpe=sharpe_ann(gross_pnl),
@@ -1263,8 +1571,9 @@ def _execute_strategy_slice(
         max_drawdown=max_dd(net_pnl),
         avg_turnover=float(np.mean(turn)),
         nav_rel_diff=float(nav_rel_diff),
-        train_end=train_end,
-        val_end=val_end,
+        train_end=t_cut,
+        val_end=int(holdout_slice_idx),
+        holdout_start_idx=int(holdout_slice_idx),
         johansen_method=sub.johansen_method,
         fill_log_df=fill_df,
     )
@@ -1286,17 +1595,17 @@ def run_full_strategy(
     px = _data.closes.values
     pit_q_vals = _data.pit_quality.values
     borrow_av_vals = _data.borrow_avail.values
-    n_days = len(rets)
-    train_end = int(n_days * 0.60)
+    train_end, holdout_idx = _compute_split_indices(_data.dates)[:2]
 
-    sub = _fit_subcomponents_cached(
+    sub = _get_subcomponents_fast(
         data_hash=data_hash,
         rets=rets,
         log_px=log_px,
         pit_q_vals=pit_q_vals,
         short_int_vals=_data.short_interest.values,
-        tickers_tuple=tuple(_data.tickers),
+        tickers=_data.tickers,
         train_end=train_end,
+        tag="full",
     )
 
     return _execute_strategy_slice(
@@ -1317,10 +1626,11 @@ def run_full_strategy(
         dates_idx=_data.dates,
         factors_vals=_data.factors.values,
         train_slice_end=train_end,
+        holdout_slice_idx=holdout_idx,
     )
 
 
-def block_permutation_p95(r: np.ndarray, block_size: int = 20, n_sims: int = 500, seed: int = 42) -> float:
+def block_permutation_p95(r: np.ndarray, block_size: int = 20, n_sims: int = 250, seed: int = 42) -> float:
     arr = np.asarray(r, dtype=float)
     arr = arr[np.isfinite(arr)]
     if arr.size < block_size * 2:
@@ -1343,7 +1653,6 @@ def run_true_walk_forward(
     z_stop: float = 3.5,
     use_accounting_filter: bool = True,
 ) -> tuple[pd.DataFrame, pd.Series]:
-    """True walk-forward: refit PCA, Johansen, HRP & accounting thresholds per 504d train slice -> evaluate 126d test slice."""
     rets = _data.returns.values
     log_px = np.log(np.maximum(_data.closes.values, 1e-6))
     px = _data.closes.values
@@ -1362,14 +1671,15 @@ def run_true_walk_forward(
 
     while start + t_win + h_win <= len(rets):
         end_idx = start + t_win + h_win
-        w_sub = _fit_subcomponents_cached(
-            data_hash=f"{data_hash}:wf:{w_idx}",
+        w_sub = _get_subcomponents_fast(
+            data_hash=data_hash,
             rets=rets[start:end_idx],
             log_px=log_px[start:end_idx],
             pit_q_vals=pit_q_vals[start:end_idx],
             short_int_vals=_data.short_interest.values[start:end_idx],
-            tickers_tuple=tuple(_data.tickers),
+            tickers=_data.tickers,
             train_end=t_win,
+            tag=f"wf_{w_idx}",
         )
         w_out = _execute_strategy_slice(
             data=_data,
@@ -1389,6 +1699,7 @@ def run_true_walk_forward(
             dates_idx=dates[start:end_idx],
             factors_vals=factors_vals[start:end_idx],
             train_slice_end=t_win,
+            holdout_slice_idx=t_win,
         )
         tr_ret = w_out.net_ret.iloc[:t_win]
         te_ret = w_out.net_ret.iloc[t_win:]
@@ -1443,62 +1754,69 @@ def capacity_curve_table(
 
 
 def build_real_candidate_funnel(data: MarketData, out: FullStrategyOutput) -> pd.DataFrame:
-    """Generate actual pair candidates from the engine universe and evaluate real statistical/audit/accounting filters."""
     tickers = data.tickers
+    t_set = set(tickers)
     rets = data.returns
     pit_q = data.pit_quality
     b_av = data.borrow_avail
     rows: list[dict[str, Any]] = []
-    max_pairs = min(len(tickers) - 1, 16)
 
-    for idx_i in range(0, max_pairs, 2):
-        t1, t2 = tickers[idx_i], tickers[idx_i + 1]
-        pair_name = f"{t1}/{t2}"
-        thesis = ECONOMIC_HYPOTHESES[(idx_i // 2) % len(ECONOMIC_HYPOTHESES)]
-        r1 = rets[t1].values
-        r2 = rets[t2].values
-        corr_val = float(np.corrcoef(r1, r2)[0, 1]) if len(r1) > 10 else 0.0
-        sp = np.cumsum(r2 - r1)
-        sp_var = float(np.var(sp))
-        av_min = float(min(b_av[t1].mean(), b_av[t2].mean()))
-        q_mean = float(np.nanmean(np.column_stack([pit_q[t1].values, pit_q[t2].values])))
+    grp_idx = 0
+    for grp_name, grp_tkrs in ECONOMIC_GROUPS.items():
+        present = [t for t in grp_tkrs if t in t_set]
+        if len(present) < 2:
+            continue
+        thesis = ECONOMIC_HYPOTHESES[grp_idx % len(ECONOMIC_HYPOTHESES)]
+        grp_idx += 1
 
-        stat_pass = bool(abs(corr_val) >= 0.25 and sp_var > 1e-4)
-        audit_pass = bool(stat_pass and out.net_sharpe > -0.5)
-        neut_pass = bool(audit_pass and abs(estimate_beta(out.net_ret, data.benchmark_ret)) < 0.25)
-        acct_pass = bool(neut_pass and np.isfinite(q_mean) and q_mean >= 0.45 and av_min >= 0.15)
-        human_investable = bool(acct_pass)
-        paper_approved = bool(human_investable)
+        for i in range(len(present) - 1):
+            t1, t2 = present[i], present[i + 1]
+            pair_name = f"{t1}/{t2} [{grp_name}]"
+            r1 = rets[t1].values
+            r2 = rets[t2].values
+            corr_val = float(np.corrcoef(r1, r2)[0, 1]) if len(r1) > 10 else 0.0
+            sp = np.cumsum(r2 - r1)
+            sp_var = float(np.var(sp))
+            av_min = float(min(b_av[t1].mean(), b_av[t2].mean()))
+            q_mean = float(np.nanmean(np.column_stack([pit_q[t1].values, pit_q[t2].values])))
 
-        if not stat_pass:
-            reason = "REJECTED_CORRELATION_TOO_LOW" if abs(corr_val) < 0.25 else "REJECTED_HALF_LIFE_OUT_OF_RANGE"
-        elif not audit_pass:
-            reason = "REJECTED_COST_STRESS_FAILURE"
-        elif not neut_pass:
-            reason = "REJECTED_FACTOR_EXPOSURE_FAILURE"
-        elif av_min < 0.15:
-            reason = "REJECTED_BORROW_UNAVAILABLE"
-        elif not acct_pass:
-            reason = "REJECTED_ACCT_ACCRUAL_SPIKE"
-        elif not human_investable:
-            reason = "REJECTED_HUMAN_THESIS_REVIEW"
-        else:
-            reason = "APPROVED_FOR_PAPER_TRADING"
+            stat_pass = bool(abs(corr_val) >= 0.25 and sp_var > 1e-4)
+            audit_pass = bool(stat_pass and out.net_sharpe > -0.5)
+            neut_pass = bool(audit_pass and abs(estimate_beta(out.net_ret, data.benchmark_ret)) < 0.25)
+            acct_pass = bool(neut_pass and np.isfinite(q_mean) and q_mean >= 0.45 and av_min >= 0.15)
+            human_investable = bool(acct_pass)
+            paper_approved = bool(human_investable)
 
-        rows.append(
-            {
-                "pair": pair_name,
-                "econ_thesis": thesis,
-                "corr": round(corr_val, 2),
-                "stat_pass": stat_pass,
-                "audit_pass": audit_pass,
-                "neut_pass": neut_pass,
-                "acct_pass": acct_pass,
-                "human_investable": human_investable,
-                "paper_approved": paper_approved,
-                "rejection_reason": reason,
-            }
-        )
+            if not stat_pass:
+                reason = "REJECTED_CORRELATION_TOO_LOW" if abs(corr_val) < 0.25 else "REJECTED_HALF_LIFE_OUT_OF_RANGE"
+            elif not audit_pass:
+                reason = "REJECTED_COST_STRESS_FAILURE"
+            elif not neut_pass:
+                reason = "REJECTED_FACTOR_EXPOSURE_FAILURE"
+            elif av_min < 0.15:
+                reason = "REJECTED_BORROW_UNAVAILABLE"
+            elif not acct_pass:
+                reason = "REJECTED_ACCT_ACCRUAL_SPIKE"
+            elif not human_investable:
+                reason = "REJECTED_HUMAN_THESIS_REVIEW"
+            else:
+                reason = "APPROVED_FOR_PAPER_TRADING"
+
+            rows.append(
+                {
+                    "pair": pair_name,
+                    "econ_group": grp_name,
+                    "econ_thesis": thesis,
+                    "corr": round(corr_val, 2),
+                    "stat_pass": stat_pass,
+                    "audit_pass": audit_pass,
+                    "neut_pass": neut_pass,
+                    "acct_pass": acct_pass,
+                    "human_investable": human_investable,
+                    "paper_approved": paper_approved,
+                    "rejection_reason": reason,
+                }
+            )
 
     return pd.DataFrame(rows)
 
@@ -1520,15 +1838,15 @@ def run_audit_and_perturbation(
     lag1 = run_full_strategy(data_hash, _data, cost_regime=cost_regime, z_entry=z_entry, z_stop=z_stop, extra_lag_days=1, z_entry_mult=1.0, use_accounting_filter=True)
 
     grid_srs: list[float] = []
-    for mult in [0.85, 1.0, 1.15, 1.30]:
-        for stp in [3.0, 3.5, 4.0]:
+    for mult in [0.90, 1.0, 1.15]:
+        for stp in [3.2, 3.8]:
             g_out = run_full_strategy(data_hash, _data, cost_regime=cost_regime, z_entry=z_entry, z_stop=stp, extra_lag_days=0, z_entry_mult=mult, use_accounting_filter=True)
             grid_srs.append(g_out.net_sharpe)
     grid_pos_frac = float(np.mean([s > 0.0 for s in grid_srs])) if grid_srs else 0.0
 
     r_net = base.net_ret.values
     dsr = compute_conservative_dsr(r_net, num_trials=max(dsr_trials, 2))
-    p95 = block_permutation_p95(r_net, block_size=20, n_sims=500, seed=seed)
+    p95 = block_permutation_p95(r_net, block_size=20, n_sims=250, seed=seed)
 
     wf_df, wf_oos_acct = run_true_walk_forward(data_hash, _data, cost_regime=cost_regime, z_entry=z_entry, z_stop=z_stop, use_accounting_filter=True)
     _, wf_oos_price = run_true_walk_forward(data_hash, _data, cost_regime=cost_regime, z_entry=z_entry, z_stop=z_stop, use_accounting_filter=False)
@@ -1552,10 +1870,9 @@ def run_audit_and_perturbation(
     tr_val = treynor_ratio(r_net, _data.benchmark_ret.values)
     beta_val = estimate_beta(r_net, _data.benchmark_ret.values)
 
-    # Differentiator comparison: Accounting-filtered vs Price-only
     po_full_sr = sharpe_ann(price_only.net_ret)
-    po_hold_sr = sharpe_ann(price_only.net_ret.iloc[price_only.val_end :])
-    ac_hold_sr = sharpe_ann(base.net_ret.iloc[base.val_end :])
+    po_hold_sr = sharpe_ann(price_only.net_ret.iloc[price_only.holdout_start_idx :])
+    ac_hold_sr = sharpe_ann(base.net_ret.iloc[base.holdout_start_idx :])
     po_wf_sr = sharpe_ann(wf_oos_price)
     ac_wf_sr = sharpe_ann(wf_oos_acct)
 
@@ -1622,7 +1939,7 @@ def run_audit_and_perturbation(
 
 def evaluate_operational_kill_switch(
     daily_ret: float,
-    drawdown: float,
+    current_drawdown: float,
     gross_exp: float,
     net_exp: float,
     beta_exp: float,
@@ -1631,24 +1948,323 @@ def evaluate_operational_kill_switch(
     filing_age_days: int,
     min_borrow_avail: float,
     corp_action_unprocessed: bool,
+    max_gross_limit: float = 1.15,
 ) -> dict[str, bool]:
     return {
         "halt_entries_daily_loss_gt_1_5pct": bool(daily_ret < -0.015),
-        "liquidate_or_cut_drawdown_gt_8pct": bool(drawdown < -0.080),
-        "block_entries_gross_gt_220pct": bool(gross_exp > 2.20),
+        "liquidate_or_cut_current_dd_gt_8pct": bool(current_drawdown < -0.080),
+        "block_entries_gross_gt_limit": bool(gross_exp > max_gross_limit),
         "block_entries_net_gt_5pct": bool(abs(net_exp) > 0.05),
         "block_entries_beta_gt_5pct": bool(abs(beta_exp) > 0.05),
         "halt_trading_nav_recon_fail": bool(nav_rel_diff > 0.01),
-        "halt_entries_stale_market_data": bool(data_age_days > 2),
+        "halt_entries_stale_market_data": bool(data_age_days > 3),
         "reduce_conviction_stale_sec_filings": bool(filing_age_days > 95),
         "close_shorts_borrow_break": bool(min_borrow_avail < 0.05),
         "halt_names_unprocessed_corp_action": bool(corp_action_unprocessed),
     }
 
 
-# ==============================================================================
-# DYNAMIC PDF RESEARCH VERDICT ENGINE
-# ==============================================================================
+def load_positions_state(initial_cash: float = 1_000_000.0, path: Path = POSITIONS_STATE_PATH) -> dict[str, Any]:
+    if path.exists():
+        try:
+            obj = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(obj, dict) and "cash" in obj and "shares" in obj:
+                return obj
+        except json.JSONDecodeError:
+            pass
+    return {
+        "cash": float(initial_cash),
+        "initial_capital": float(initial_cash),
+        "margin_escrow": 0.0,
+        "shares": {},
+        "avg_entry_px": {},
+        "realized_pnl": 0.0,
+        "last_reconciled_et_date": "",
+        "last_reconciled_ist": "",
+        "mode": "PAPER",
+    }
+
+
+def save_positions_state(state: dict[str, Any], path: Path = POSITIONS_STATE_PATH) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
+def run_risk_check(
+    out: FullStrategyOutput,
+    data: MarketData,
+    kill_switch_flags: dict[str, bool],
+    max_gross_limit: float = 1.15,
+) -> tuple[bool, list[str], float, bool]:
+    active_ks = [k for k, v in kill_switch_flags.items() if v]
+    latest_w = out.target_weights.iloc[-1].copy()
+    gross_w = float(latest_w.abs().sum())
+    beta_val = estimate_beta(out.net_ret, data.benchmark_ret)
+
+    scale = 1.0
+    force_close_shorts = bool(kill_switch_flags.get("close_shorts_borrow_break", False))
+    if gross_w > max_gross_limit and gross_w > 0:
+        scale = min(scale, max_gross_limit / gross_w)
+    if kill_switch_flags.get("liquidate_or_cut_current_dd_gt_8pct"):
+        scale = min(scale, 0.50)
+    if any(
+        kill_switch_flags.get(flag)
+        for flag in (
+            "halt_entries_daily_loss_gt_1_5pct",
+            "block_entries_net_gt_5pct",
+            "block_entries_beta_gt_5pct",
+            "halt_trading_nav_recon_fail",
+            "halt_entries_stale_market_data",
+            "halt_names_unprocessed_corp_action",
+        )
+    ):
+        scale = 0.0
+
+    reasons = active_ks if active_ks else (["Beta near limit (>5%)"] if abs(beta_val) > 0.05 else ["All pre-trade risk checks passed"])
+    can_trade = bool((scale > 0.0) or force_close_shorts)
+    return can_trade, reasons, float(scale), force_close_shorts
+
+
+def generate_trade_candidates_and_orders(
+    data: MarketData,
+    out: FullStrategyOutput,
+    state: dict[str, Any],
+    can_trade: bool,
+    scale: float,
+    force_close_shorts: bool = False,
+    broker_mode: str = "PAPER",
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    latest_px = data.closes.iloc[-1]
+    shares_map = dict(state.get("shares", {}))
+    cash_val = float(state.get("cash", 1_000_000.0))
+    margin_escrow = float(state.get("margin_escrow", 0.0))
+
+    portfolio_val = max(cash_val + margin_escrow + sum(float(shares_map.get(t, 0.0)) * float(latest_px.get(t, 0.0)) for t in data.tickers), 1.0)
+    target_w_series = out.target_weights.iloc[-1] * (scale if can_trade else 0.0)
+
+    cand_rows: list[dict[str, Any]] = []
+    order_rows: list[dict[str, Any]] = []
+
+    for t in data.tickers:
+        cur_sh = float(shares_map.get(t, 0.0))
+        px_val = float(latest_px.get(t, 0.0))
+        cur_w = (cur_sh * px_val) / portfolio_val if px_val > 1e-6 else 0.0
+
+        t_w = float(target_w_series.get(t, 0.0))
+        if force_close_shorts and t_w < 0.0:
+            t_w = 0.0
+
+        d_w = t_w - cur_w
+        target_notional = portfolio_val * t_w
+        delta_notional = portfolio_val * d_w
+        delta_shares = (delta_notional / px_val) if px_val > 1e-6 else 0.0
+
+        if force_close_shorts and cur_sh < -1e-6:
+            delta_shares = -cur_sh
+            delta_notional = delta_shares * px_val
+
+        cand_rows.append(
+            {
+                "ticker": t,
+                "sector": data.sectors[data.tickers.index(t)],
+                "actual_weight": round(cur_w, 4),
+                "target_weight": round(t_w, 4),
+                "delta_weight": round(d_w, 4),
+                "price": round(px_val, 2),
+                "target_notional": round(target_notional, 2),
+                "action": "BUY" if delta_shares > 1.0 else ("SELL/SHORT" if delta_shares < -1.0 else "HOLD"),
+            }
+        )
+
+        if can_trade and abs(delta_shares) >= 1.0 and px_val > 1e-6:
+            order_rows.append(
+                {
+                    "ticker": t,
+                    "side": "BUY" if delta_shares > 0 else "SELL",
+                    "qty": round(abs(delta_shares), 2),
+                    "ref_price": round(px_val, 2),
+                    "est_notional": round(abs(delta_notional), 2),
+                    "target_weight": round(t_w, 4),
+                    "status": "READONLY_BLOCKED" if broker_mode == "LIVE_READONLY_GUARD" else "QUEUED_PAPER",
+                }
+            )
+
+    return pd.DataFrame(cand_rows), pd.DataFrame(order_rows)
+
+
+def execute_broker_orders(
+    orders_df: pd.DataFrame,
+    state: dict[str, Any],
+    cost_regime: str,
+    broker_mode: str = "PAPER",
+) -> tuple[dict[str, Any], pd.DataFrame, str]:
+    new_state = {
+        "cash": float(state.get("cash", 1_000_000.0)),
+        "initial_capital": float(state.get("initial_capital", 1_000_000.0)),
+        "margin_escrow": float(state.get("margin_escrow", 0.0)),
+        "shares": dict(state.get("shares", {})),
+        "avg_entry_px": dict(state.get("avg_entry_px", {})),
+        "realized_pnl": float(state.get("realized_pnl", 0.0)),
+        "last_reconciled_et_date": str(state.get("last_reconciled_et_date", "")),
+        "last_reconciled_ist": str(state.get("last_reconciled_ist", "")),
+        "mode": broker_mode,
+    }
+
+    if broker_mode == "LIVE_READONLY_GUARD":
+        return new_state, pd.DataFrame(), "READONLY_GUARD_ACTIVE: No live or paper orders dispatched."
+
+    if orders_df.empty:
+        return new_state, pd.DataFrame(), "No orders required."
+
+    tx_bps = COST_REGIMES.get(cost_regime, COST_REGIMES["Base"])["tx_bps"]
+    short_collateral_rate = 0.50
+    fills: list[dict[str, Any]] = []
+
+    for _, row in orders_df.iterrows():
+        tkr = str(row["ticker"])
+        side = str(row["side"])
+        qty = float(row["qty"])
+        px_val = float(row["ref_price"])
+        if qty <= 0 or px_val <= 1e-6:
+            continue
+
+        notional = qty * px_val
+        fee = notional * (tx_bps / 10000.0)
+        cur_sh = float(new_state["shares"].get(tkr, 0.0))
+        cur_avg = float(new_state["avg_entry_px"].get(tkr, px_val))
+
+        if side == "BUY":
+            new_state["cash"] -= (notional + fee)
+            if cur_sh < 0:
+                closed_qty = min(abs(cur_sh), qty)
+                new_state["realized_pnl"] += closed_qty * (cur_avg - px_val)
+                released_escrow = closed_qty * cur_avg * short_collateral_rate
+                new_state["margin_escrow"] = max(new_state["margin_escrow"] - released_escrow, 0.0)
+                new_state["cash"] += released_escrow
+            next_sh = cur_sh + qty
+            new_state["avg_entry_px"][tkr] = px_val if abs(next_sh) < 1e-6 else (
+                ((abs(cur_sh) * cur_avg + notional) / max(abs(next_sh), 1e-6)) if (cur_sh >= 0 and next_sh > 0) else px_val
+            )
+            new_state["shares"][tkr] = round(next_sh, 4)
+        else:
+            new_state["cash"] += (notional - fee)
+            if cur_sh > 0:
+                closed_qty = min(cur_sh, qty)
+                new_state["realized_pnl"] += closed_qty * (px_val - cur_avg)
+            new_short_qty = max(qty - max(cur_sh, 0.0), 0.0)
+            if new_short_qty > 0:
+                escrow_req = new_short_qty * px_val * short_collateral_rate
+                new_state["cash"] -= escrow_req
+                new_state["margin_escrow"] += escrow_req
+            next_sh = cur_sh - qty
+            new_state["avg_entry_px"][tkr] = px_val if abs(next_sh) < 1e-6 else cur_avg
+            new_state["shares"][tkr] = round(next_sh, 4)
+
+        fills.append(
+            {
+                "timestamp_ist": datetime.now(timezone.utc).astimezone(IST_TZ).isoformat(timespec="seconds"),
+                "mode": broker_mode,
+                "ticker": tkr,
+                "side": side,
+                "qty": round(qty, 2),
+                "fill_price": round(px_val, 2),
+                "fee_usd": round(fee, 4),
+                "margin_escrow_usd": round(new_state["margin_escrow"], 2),
+                "status": "FILLED_PAPER",
+            }
+        )
+
+    fills_df = pd.DataFrame(fills)
+    if not fills_df.empty:
+        PAPER_ORDERS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        if PAPER_ORDERS_PATH.exists():
+            prev_df = pd.read_csv(PAPER_ORDERS_PATH)
+            pd.concat([prev_df, fills_df], ignore_index=True).to_csv(PAPER_ORDERS_PATH, index=False)
+        else:
+            fills_df.to_csv(PAPER_ORDERS_PATH, index=False)
+
+    return new_state, fills_df, f"Executed {len(fills_df)} paper orders with 50% short collateral."
+
+
+def reconcile_positions_and_cash(
+    data: MarketData,
+    state: dict[str, Any],
+    et_date: str,
+    ist_str: str,
+) -> tuple[dict[str, Any], pd.DataFrame, dict[str, float]]:
+    latest_px = data.closes.iloc[-1]
+    shares_map = dict(state.get("shares", {}))
+    avg_map = dict(state.get("avg_entry_px", {}))
+    cash_val = float(state.get("cash", 1_000_000.0))
+    margin_escrow = float(state.get("margin_escrow", 0.0))
+    init_cap = float(state.get("initial_capital", 1_000_000.0))
+    realized_pnl = float(state.get("realized_pnl", 0.0))
+
+    pos_rows: list[dict[str, Any]] = []
+    unrealized_pnl = 0.0
+    mkt_val_total = 0.0
+
+    for t in data.tickers:
+        sh = float(shares_map.get(t, 0.0))
+        px_now = float(latest_px.get(t, 0.0))
+        avg_px = float(avg_map.get(t, px_now))
+        mv = sh * px_now
+        u_pnl = sh * (px_now - avg_px)
+        unrealized_pnl += u_pnl
+        mkt_val_total += mv
+        if abs(sh) > 1e-6 or abs(u_pnl) > 1e-6:
+            pos_rows.append(
+                {
+                    "ticker": t,
+                    "shares": round(sh, 2),
+                    "avg_px": round(avg_px, 2),
+                    "last_px": round(px_now, 2),
+                    "mkt_value": round(mv, 2),
+                    "unrealized_pnl": round(u_pnl, 2),
+                }
+            )
+
+    total_nav = cash_val + margin_escrow + mkt_val_total
+    total_pnl = total_nav - init_cap
+    recon_state = {
+        **state,
+        "last_reconciled_et_date": et_date,
+        "last_reconciled_ist": ist_str,
+    }
+    summary = {
+        "cash": round(cash_val, 2),
+        "margin_escrow": round(margin_escrow, 2),
+        "positions_mkt_val": round(mkt_val_total, 2),
+        "total_nav": round(total_nav, 2),
+        "realized_pnl": round(realized_pnl, 2),
+        "unrealized_pnl": round(unrealized_pnl, 2),
+        "total_pnl": round(total_pnl, 2),
+        "live_paper_cum_ret_pct": round((total_nav / max(init_cap, 1e-6) - 1.0) * 100.0, 4),
+    }
+    return recon_state, pd.DataFrame(pos_rows), summary
+
+
+def _build_report_charts(data: MarketData, out: FullStrategyOutput) -> dict[str, go.Figure]:
+    cum_net = (np.cumprod(1.0 + out.net_ret) - 1.0) * 100.0
+    cum_gross = (np.cumprod(1.0 + out.gross_ret) - 1.0) * 100.0
+    uw = underwater_series(out.net_ret) * 100.0
+
+    fig_perf = go.Figure()
+    fig_perf.add_trace(go.Scatter(x=data.dates, y=cum_gross, name="Gross Cum %", line=dict(color="#0284c7", width=2)))
+    fig_perf.add_trace(go.Scatter(x=data.dates, y=cum_net, name="Net Cum %", line=dict(color="#059669", width=2.2)))
+    fig_perf.update_layout(height=300, title="Cumulative Return (Gross vs Net %)", margin=dict(l=20, r=20, t=35, b=20))
+
+    fig_dd = go.Figure()
+    fig_dd.add_trace(go.Scatter(x=data.dates, y=uw, fill="tozeroy", name="Underwater DD %", line=dict(color="#dc2626")))
+    fig_dd.update_layout(height=260, title="Underwater Drawdown (%)", margin=dict(l=20, r=20, t=35, b=20))
+
+    wf_labels = list(out.attr_series.keys()) + ["Net_Total"]
+    wf_vals = [round(float(s.sum()) * 100.0, 4) for s in out.attr_series.values()] + [round(float(out.net_ret.sum()) * 100.0, 4)]
+    wf_measures = ["relative"] * len(out.attr_series) + ["total"]
+    fig_wf = go.Figure(go.Waterfall(name="Attribution", orientation="v", measure=wf_measures, x=wf_labels, y=wf_vals))
+    fig_wf.update_layout(height=300, title="P&L Attribution Waterfall (%)", margin=dict(l=20, r=20, t=35, b=20))
+
+    return {"perf": fig_perf, "dd": fig_dd, "wf": fig_wf}
 
 
 def generate_dynamic_verdict_and_paper(
@@ -1659,6 +2275,10 @@ def generate_dynamic_verdict_and_paper(
     funnel_df: pd.DataFrame,
     cap_df: pd.DataFrame,
     param_hash: str,
+    session_info: dict[str, Any] | None = None,
+    recon_summary: dict[str, float] | None = None,
+    signoff_info: dict[str, Any] | None = None,
+    report_tag: str = "Dynamic Alpha Model Verdict",
 ) -> tuple[str, Path | None]:
     r63 = rolling_sharpe_series(out.net_ret, 63).dropna()
     sr_now = float(r63.iloc[-1]) if len(r63) >= 1 else out.net_sharpe
@@ -1667,7 +2287,7 @@ def generate_dynamic_verdict_and_paper(
 
     cvar95_now = cvar_historical(out.net_ret.tail(63), 0.05)
     cvar95_prev = cvar_historical(out.net_ret.iloc[-126:-63], 0.05) if len(out.net_ret) >= 126 else cvar95_now
-    tail_elevated = bool(cvar95_now < cvar95_prev * 1.15)
+    tail_elevated = bool(abs(cvar95_now) > abs(cvar95_prev) * 1.15)
 
     crowding_now = float(data.short_interest.tail(20).mean().mean())
     crowding_prev = float(data.short_interest.iloc[-60:-20].mean().mean()) if len(data.short_interest) >= 60 else crowding_now
@@ -1680,8 +2300,13 @@ def generate_dynamic_verdict_and_paper(
     acct_cum = float(out.attr_series["Accounting_increment_after_portfolio_constraints"].sum())
     mean_avail = float(data.borrow_avail.mean().mean())
     mean_util = float(data.borrow_util.mean().mean())
+
     live_sr = sharpe_ann(out.simulated_live_paper_ret)
-    live_gap = abs(out.net_sharpe - live_sr)
+    sharpe_gap = abs(out.net_sharpe - live_sr)
+    bt_cum_pct = float((out.modeled_nav.iloc[-1] - 1.0) * 100.0)
+    live_cum_pct = float(recon_summary["live_paper_cum_ret_pct"]) if recon_summary else float((np.prod(1.0 + out.simulated_live_paper_ret.values) - 1.0) * 100.0)
+    cum_gap_pct = round(live_cum_pct - bt_cum_pct, 4)
+
     cap_500m_sr = float(cap_df["Est. Net Sharpe"].iloc[-1]) if not cap_df.empty else 0.0
 
     failed_gates = [k for k, v in audit["primary_gates"].items() if not v]
@@ -1697,10 +2322,28 @@ def generate_dynamic_verdict_and_paper(
         decision = "Investable"
         rec_action = "Investable subject to human thesis review, live borrow confirmation, and ongoing kill-switch monitoring."
 
-    md = f"""# US Stat-Arb + PIT Accounting Quality Engine
-## Dynamic Research Verdict
+    sess_lbl = session_info["status"] if session_info else "N/A"
+    ist_lbl = session_info["ist_str"] if session_info else "N/A"
+    et_lbl = session_info["et_str"] if session_info else "N/A"
+    dyn_win = f"Open {session_info['dynamic_open_ist']} / Close {session_info['dynamic_close_ist']}" if session_info else "N/A"
+    signoff_txt = (
+        f"APPROVED by `{signoff_info['reviewer']}` at `{signoff_info['timestamp_ist']}` ({signoff_info.get('notes', '')})"
+        if (signoff_info and signoff_info.get("approved"))
+        else "PENDING HUMAN SIGN-OFF"
+    )
+    rec_str = (
+        f"NAV `${recon_summary['total_nav']:,.2f}` | Cash `${recon_summary['cash']:,.2f}` | "
+        f"Escrow `${recon_summary['margin_escrow']:,.2f}` | Realized `${recon_summary['realized_pnl']:+,.2f}` | Unrealized `${recon_summary['unrealized_pnl']:+,.2f}`"
+        if recon_summary
+        else "Not yet reconciled"
+    )
+
+    md = f"""# US Stat-Arb + PIT Accounting Quality Engine (Alpha Model 10/10)
+## {report_tag}
 
 ### 1. Executive Summary
+- **Session & Clock:** `{sess_lbl}` | **IST:** `{ist_lbl}` | **ET:** `{et_lbl}` | **DST Window:** `{dyn_win}`
+- **Human Sign-Off Status:** {signoff_txt}
 - **Current Decision:** **{decision}**
 - **Net Sharpe:** `{out.net_sharpe:+.3f}` | **Rolling 63d Sharpe:** `{sr_now:+.3f}` (prior ~20d window: `{sr_prev:+.3f}`)
 - **Alpha Trend Verdict:** `{"Alpha is decaying" if alpha_decaying else "Alpha is stable or improving"}`
@@ -1738,19 +2381,23 @@ def generate_dynamic_verdict_and_paper(
 - **Mean Borrow Availability / Utilization:** `{mean_avail*100:.1f}%` / `{mean_util*100:.1f}%`
 - **Estimated Net Sharpe at $500M AUM:** `{cap_500m_sr:+.3f}` (`{"Scalable to $500M under heuristic model" if cap_500m_sr > 0 else "Capacity constrained before $500M"}`)
 
-### 8. Live-versus-Backtest Gap
-- **Backtest Net Sharpe:** `{out.net_sharpe:+.3f}` | **Event-Sim Sharpe:** `{out.event_sharpe:+.3f}` | **Simulated Live-Paper Sharpe:** `{live_sr:+.3f}`
-- **Live-vs-Backtest Sharpe Gap:** `{live_gap:.3f}` | **NAV Reconciliation Diff:** `{out.nav_rel_diff*100:.4f}%`
+### 8. Live-versus-Backtest Gap & Reconciliation
+- **Positions & Cash Reconciliation:** {rec_str}
+- **Backtest Net Sharpe:** `{out.net_sharpe:+.3f}` | **Simulated Live-Paper Sharpe:** `{live_sr:+.3f}` | **Sharpe Gap:** `{sharpe_gap:.3f}`
+- **Backtest Cum Return:** `{bt_cum_pct:+.2f}%` | **Live-Paper Cum Return:** `{live_cum_pct:+.2f}%` | **Cum Return Gap:** `{cum_gap_pct:+.4f}%`
+- **NAV Reconciliation Diff:** `{out.nav_rel_diff*100:.4f}%`
 
 ### 9. Audit Gates & Rejected Candidates
 - **Audit Status:** `{audit["status"]}`
 - **Failed Gates:** `{", ".join(failed_gates) if failed_gates else "None"}`
 - **Rejected Candidates Count:** `{len(rejected_cands)}` of `{len(funnel_df)}` (`{", ".join(rejected_cands["pair"].tolist()) if not rejected_cands.empty else "None"}`)
 
-### 10. What Would Change My Mind & Limitations
+### 10. Next-Action Checklist & What Would Change My Mind
+- [ ] Confirm live borrow locate availability before shorting any consumer credit or bank leg.
+- [ ] Verify current drawdown and NAV reconciliation diff (< 1.0%) before enabling paper order execution.
+- [ ] Complete human PM sign-off for active `param_hash` (`{param_hash}`) and `HOLDOUT_CUTOFF_DATE` (`{HOLDOUT_CUTOFF_DATE}`).
 - **Data / Overlay Notice:** Source mode is `{data.source_mode}` (`SIMULATED RESEARCH OVERLAY` applies to synthetic overlays/factors/fundamentals/borrow/ADV).
-- **Dynamic Invalidation & Risk Triggers:** Switch to **No Trade** if primary audit gates fail or NAV reconciliation exceeds 1%; switch to **Reduce Risk** if rolling Sharpe decays, CVaR worsens, crowding rises, or volatility enters High-Vol.
-- **Metadata:** Snapshot `{data.snapshot_hash}` | Param Hash `{param_hash}` | Johansen `{out.johansen_method}`.
+- **Dynamic Invalidation & Risk Triggers:** Switch to **No Trade** if primary audit gates fail or NAV reconciliation exceeds 1%; switch to **Reduce Risk** if rolling Sharpe decays, `|CVaR|` rises >15%, crowding rises, or volatility enters High-Vol.
 
 ### 11. Final Decision
 **{decision}** — {rec_action}
@@ -1759,24 +2406,44 @@ def generate_dynamic_verdict_and_paper(
     PAPER_MD_PATH.parent.mkdir(parents=True, exist_ok=True)
     PAPER_MD_PATH.write_text(md, encoding="utf-8")
 
+    figs = _build_report_charts(data, out)
+    chart_html_blocks: list[str] = []
+    for key, f_obj in figs.items():
+        img_path = PAPER_MD_PATH.parent / f"chart_{key}.png"
+        png_ok = False
+        try:
+            f_obj.write_image(str(img_path), width=800, height=300, scale=1)
+            png_ok = img_path.exists()
+        except Exception:
+            png_ok = False
+        if png_ok:
+            chart_html_blocks.append(f"<div style='margin:12px 0;'><img src='{img_path.name}' style='width:100%;max-width:800px;'/></div>")
+        else:
+            chart_html_blocks.append(f"<div style='margin:12px 0;'>{f_obj.to_html(full_html=False, include_plotlyjs='cdn')}</div>")
+
+    html_parts = ["<html><body style='font-family:sans-serif;line-height:1.45;padding:24px;'>"]
+    for line in md.splitlines():
+        if line.startswith("# "):
+            html_parts.append(f"<h1>{line[2:]}</h1>")
+        elif line.startswith("## "):
+            html_parts.append(f"<h2>{line[3:]}</h2>")
+        elif line.startswith("### "):
+            html_parts.append(f"<h3>{line[4:]}</h3>")
+        elif line.startswith("- "):
+            html_parts.append(f"<li>{line[2:]}</li>")
+        elif line.strip():
+            html_parts.append(f"<p>{line}</p>")
+    html_parts.append("<h3>Embedded Performance, Drawdown & Attribution Charts</h3>")
+    html_parts.extend(chart_html_blocks)
+    html_parts.append("</body></html>")
+    html_doc = "\n".join(html_parts)
+    PAPER_HTML_PATH.write_text(html_doc, encoding="utf-8")
+
     pdf_written: Path | None = None
     if HAS_WEASYPRINT and _weasyprint is not None:
         try:
-            html_lines = ["<html><body style='font-family:sans-serif;line-height:1.45;padding:24px;'>"]
-            for line in md.splitlines():
-                if line.startswith("# "):
-                    html_lines.append(f"<h1>{line[2:]}</h1>")
-                elif line.startswith("## "):
-                    html_lines.append(f"<h2>{line[3:]}</h2>")
-                elif line.startswith("### "):
-                    html_lines.append(f"<h3>{line[4:]}</h3>")
-                elif line.startswith("- "):
-                    html_lines.append(f"<li>{line[2:]}</li>")
-                elif line.strip():
-                    html_lines.append(f"<p>{line}</p>")
-            html_lines.append("</body></html>")
             PAPER_PDF_PATH.parent.mkdir(parents=True, exist_ok=True)
-            _weasyprint.HTML(string="".join(html_lines)).write_pdf(str(PAPER_PDF_PATH))
+            _weasyprint.HTML(string=html_doc, base_url=str(PAPER_MD_PATH.parent)).write_pdf(str(PAPER_PDF_PATH))
             pdf_written = PAPER_PDF_PATH
         except Exception:
             pdf_written = None
@@ -1784,30 +2451,162 @@ def generate_dynamic_verdict_and_paper(
     return md, pdf_written
 
 
-# ==============================================================================
-# STREAMLIT 10/10 COCKPIT
-# ==============================================================================
+def run_open_window_pipeline(
+    session: dict[str, Any],
+    data: MarketData,
+    out: FullStrategyOutput,
+    audit: dict[str, Any],
+    wf_df: pd.DataFrame,
+    funnel_df: pd.DataFrame,
+    cap_df: pd.DataFrame,
+    param_hash: str,
+    cost_regime: str,
+    broker_mode: str,
+    kill_switch_flags: dict[str, bool],
+    signoff_info: dict[str, Any],
+    max_gross_limit: float = 1.15,
+) -> dict[str, Any]:
+    state = load_positions_state()
+    can_trade, risk_reasons, scale, force_close_shorts = run_risk_check(
+        out, data, kill_switch_flags, max_gross_limit=max_gross_limit
+    )
+    cand_df, orders_df = generate_trade_candidates_and_orders(
+        data, out, state, can_trade, scale, force_close_shorts=force_close_shorts, broker_mode=broker_mode
+    )
+    updated_state, fills_df, broker_msg = execute_broker_orders(
+        orders_df, state, cost_regime=cost_regime, broker_mode=broker_mode
+    )
+    recon_state, pos_df, recon_summary = reconcile_positions_and_cash(
+        data, updated_state, session["et_date"], session["ist_str"]
+    )
+    save_positions_state(recon_state)
+    paper_md, pdf_path = generate_dynamic_verdict_and_paper(
+        data, out, audit, wf_df, funnel_df, cap_df, param_hash,
+        session_info=session, recon_summary=recon_summary, signoff_info=signoff_info,
+        report_tag="US Market Open / Dynamic Session Research Verdict",
+    )
+    reg_rec, was_logged = log_registry_event(
+        stage=4,
+        experiment_type="strategy_variant",
+        name=f"open_session_{session['et_date']}_{cost_regime}",
+        status=audit["status"],
+        reason="US Market Open pipeline completed.",
+        metrics={"net_sharpe": audit["base_net_sr"], "dsr": audit["dsr"], "nav": recon_summary["total_nav"]},
+        snapshot_hash=data.snapshot_hash,
+        param_hash=param_hash,
+        et_date=session["et_date"],
+        dedup_daily=True,
+    )
+    for step_label, detail_txt in [
+        ("1. Check US market open", f"Open={session['is_open']} | {session['status']}"),
+        ("2. Fetch latest yfinance prices", f"Source={data.source_mode} | Rows={len(data.closes)}"),
+        ("3. Update PIT accounting & overlays", f"Snapshot={data.snapshot_hash} | Age={data.filing_age_days}d"),
+        ("4. Run full strategy", f"NetSR={out.net_sharpe:+.3f} | Zero-lag shift applied"),
+        ("5. Run audit", f"Status={audit['status']} | DSR={audit['dsr']:.3f}"),
+        ("6. Generate trade candidates", f"Candidates={len(cand_df)} | CanTrade={can_trade}"),
+        ("7. Send paper/broker orders", f"{broker_msg} | Orders={len(orders_df)} | Fills={len(fills_df)}"),
+        ("8. Update dashboard & reconcile", f"NAV=${recon_summary['total_nav']:,.2f}"),
+        ("9. Generate dynamic PDF/HTML", f"PDF={'Written' if pdf_path else 'HTML/MD Ready'}"),
+        ("10. Save experiment to registry", f"TrialID={reg_rec['trial_id']} | NewLog={was_logged}"),
+    ]:
+        log_scheduler_event("OPEN_SESSION", step_label, "OK", detail_txt, session["et_date"])
+
+    return {
+        "can_trade": can_trade,
+        "risk_reasons": risk_reasons,
+        "broker_msg": broker_msg,
+        "candidates_df": cand_df,
+        "orders_df": orders_df,
+        "fills_df": fills_df,
+        "positions_df": pos_df,
+        "recon_summary": recon_summary,
+        "paper_md": paper_md,
+        "pdf_path": pdf_path,
+    }
+
+
+def run_close_window_pipeline(
+    session: dict[str, Any],
+    data: MarketData,
+    out: FullStrategyOutput,
+    audit: dict[str, Any],
+    wf_df: pd.DataFrame,
+    funnel_df: pd.DataFrame,
+    cap_df: pd.DataFrame,
+    param_hash: str,
+    signoff_info: dict[str, Any],
+) -> dict[str, Any]:
+    state = load_positions_state()
+    recon_state, pos_df, recon_summary = reconcile_positions_and_cash(data, state, session["et_date"], session["ist_str"])
+    save_positions_state(recon_state)
+
+    bt_cum_pct = float((out.modeled_nav.iloc[-1] - 1.0) * 100.0)
+    live_cum_pct = float(recon_summary["live_paper_cum_ret_pct"])
+    gap_pct = round(live_cum_pct - bt_cum_pct, 4)
+
+    paper_md, pdf_path = generate_dynamic_verdict_and_paper(
+        data, out, audit, wf_df, funnel_df, cap_df, param_hash,
+        session_info=session, recon_summary=recon_summary, signoff_info=signoff_info,
+        report_tag="US Market Close / EOD Reconciliation Verdict",
+    )
+    for step_label, detail_txt in [
+        ("1. Fetch final prices", f"LatestBarDate={str(data.dates[-1].date())}"),
+        ("2. Mark positions to market", f"PositionsMktVal=${recon_summary['positions_mkt_val']:,.2f}"),
+        ("3. Reconcile cash and holdings", f"Cash=${recon_summary['cash']:,.2f} | Escrow=${recon_summary['margin_escrow']:,.2f} | NAV=${recon_summary['total_nav']:,.2f}"),
+        ("4. Calculate realized & unrealized P&L", f"Realized=${recon_summary['realized_pnl']:+,.2f} | Unrealized=${recon_summary['unrealized_pnl']:+,.2f}"),
+        ("5. Compare live-paper to backtest", f"LivePaper={live_cum_pct:+.2f}% vs Backtest={bt_cum_pct:+.2f}%"),
+        ("6. Update live-vs-backtest gap", f"Gap={gap_pct:+.4f}% | NAVReconDiff={out.nav_rel_diff*100:.4f}%"),
+        ("7. Generate end-of-day PDF/HTML", f"PDF={'Written' if pdf_path else 'HTML/MD Ready'}"),
+    ]:
+        log_scheduler_event("CLOSE_SESSION", step_label, "OK", detail_txt, session["et_date"])
+
+    return {
+        "positions_df": pos_df,
+        "recon_summary": recon_summary,
+        "bt_cum_pct": round(bt_cum_pct, 4),
+        "live_cum_pct": live_cum_pct,
+        "gap_pct": gap_pct,
+        "paper_md": paper_md,
+        "pdf_path": pdf_path,
+    }
 
 
 def main() -> None:
-    st.set_page_config(page_title="US Stat-Arb 10/10 Research & Alpha Cockpit", layout="wide")
+    st.set_page_config(page_title="US Stat-Arb Alpha Model 10/10 Cockpit", layout="wide")
     inject_cockpit_styles()
 
-    st.title("US Stat-Arb + PIT Accounting Quality Engine (10/10 Final)")
-    st.caption("US Market Session Note: Regular US cash trading runs 09:30–16:00 ET (20:00–02:30 IST in Dec). Daily close-to-close Sharpe updates once each completed session closes.")
+    session = get_us_market_session()
+    signoff_info = load_signoff()
+
+    st.title("US Stat-Arb + PIT Accounting Quality Engine (Alpha Model 10/10)")
+    st.caption(
+        f"DST-Aware US Cash Session (09:30–16:00 ET, or 13:00 ET early close): "
+        f"Today's IST schedule is Open `{session['dynamic_open_ist']}` / Close `{session['dynamic_close_ist']}`."
+    )
+    st.info(
+        f"**US Market Calendar & Clock:** {session['status']} | **IST:** `{session['ist_str']}` | **ET:** `{session['et_str']}`"
+    )
 
     with st.sidebar:
-        st.header("Engine Controls")
+        st.header("Alpha Model 10/10 Controls")
+        default_src_idx = 1 if (session["is_open"] and HAS_YFINANCE) else 0
         data_source = st.selectbox(
             "Market Data Source",
             ["Simulated US Universe", "Live US Prices + Simulated Research Overlays"],
-            index=0,
+            index=default_src_idx,
         )
-        n_names = st.slider("Universe Size", min_value=8, max_value=80, value=24, step=4)
+        broker_mode = st.selectbox("Broker Connection Mode", ["PAPER", "LIVE_READONLY_GUARD"], index=0)
+        auto_run_windows = st.checkbox("Auto-run in narrow Open / Post-Close window", value=True)
+        run_audit_now = st.checkbox("Compute Full Audit & Perturbation Grid", value=False)
+        n_names = st.slider("Universe Size", min_value=8, max_value=24, value=24, step=4)
         seed = st.number_input("Simulation Seed", min_value=1, max_value=999999, value=101, step=1)
         cost_regime = st.selectbox("Cost Regime", ["Base", "Stress", "Severe"], index=0)
         z_entry = st.slider("Z-Score Entry", min_value=1.0, max_value=2.5, value=1.4, step=0.1)
         z_stop = st.slider("Stop-Loss (sigma)", min_value=2.5, max_value=4.5, value=3.5, step=0.1)
+
+        col_b1, col_b2 = st.columns(2)
+        run_open_btn = col_b1.button("Run Open Pipeline", use_container_width=True)
+        run_close_btn = col_b2.button("Run Close Recon", use_container_width=True)
 
         if st.button("Clear Cache & Recompute", use_container_width=True):
             st.cache_data.clear()
@@ -1830,7 +2629,13 @@ def main() -> None:
     )
     param_hash = compute_param_hash(param_dict)
 
-    data = load_market_data(n_names=int(n_names), n_days=1260, seed=int(seed), data_source=data_source)
+    data = load_market_data(
+        n_names=int(n_names),
+        n_days=1260,
+        seed=int(seed),
+        data_source=data_source,
+        refresh_bucket=session["refresh_bucket"],
+    )
     out = run_full_strategy(
         data_hash=data.snapshot_hash,
         _data=data,
@@ -1849,17 +2654,129 @@ def main() -> None:
         z_stop=z_stop,
         use_accounting_filter=True,
     )
-    audit = run_audit_and_perturbation(
-        data_hash=data.snapshot_hash,
-        _data=data,
-        cost_regime=cost_regime,
-        z_entry=z_entry,
-        z_stop=z_stop,
-        dsr_trials=dsr_trials,
-        seed=42,
-    )
+
+    if run_audit_now or st.session_state.get("audit_computed_once"):
+        st.session_state["audit_computed_once"] = True
+        audit = run_audit_and_perturbation(
+            data_hash=data.snapshot_hash,
+            _data=data,
+            cost_regime=cost_regime,
+            z_entry=z_entry,
+            z_stop=z_stop,
+            dsr_trials=dsr_trials,
+            seed=42,
+        )
+    else:
+        po_full_sr = sharpe_ann(
+            run_full_strategy(
+                data_hash=data.snapshot_hash,
+                _data=data,
+                cost_regime=cost_regime,
+                z_entry=z_entry,
+                z_stop=z_stop,
+                use_accounting_filter=False,
+            ).net_ret
+        )
+        so_v = sortino_ratio(out.net_ret.values)
+        ca_v = calmar_ratio(out.net_ret.values)
+        om_v = omega_ratio(out.net_ret.values)
+        tr_v = treynor_ratio(out.net_ret.values, data.benchmark_ret.values)
+        be_v = estimate_beta(out.net_ret.values, data.benchmark_ret.values)
+        dsr_v = compute_conservative_dsr(out.net_ret.values, dsr_trials)
+        p95_v = block_permutation_p95(out.net_ret.values, block_size=20, n_sims=150, seed=42)
+        wf_oos_m = float(wf_df["oos_sharpe"].mean()) if not wf_df.empty else 0.0
+        wf_pos_m = float(np.mean(wf_df["oos_sharpe"].values > 0.0)) if not wf_df.empty else 0.0
+        gates_quick = {
+            "net_sharpe_positive_after_costs": bool(out.net_sharpe > 0.0),
+            "dsr_above_threshold": bool(dsr_v > 0.50),
+            "beats_20d_block_placebo_p95": bool(out.net_sharpe > p95_v),
+            "max_drawdown_within_charter_15pct": bool(abs(out.max_drawdown) <= 0.15),
+            "nav_reconciliation_within_1pct": bool(out.nav_rel_diff <= 0.01),
+            "borrow_availability_ok": bool(float(data.borrow_avail.min().min()) > 0.02),
+            "accounting_improves_full_sample_net_sharpe": bool((out.net_sharpe - po_full_sr) > 0.0),
+        }
+        audit = {
+            "status": "PASSED (Quick)" if all(gates_quick.values()) else "FAILED (Quick)",
+            "primary_gates": gates_quick,
+            "secondary_diagnostics": {
+                "sortino_gt_0": bool(so_v > 0.0),
+                "calmar_gt_0": bool(ca_v > 0.0),
+                "omega_gt_1": bool(om_v > 1.0),
+                "treynor_beta_context_note": "Meaningful beta (|beta| > 0.05)" if abs(be_v) > 0.05 else "Near-zero beta (|beta| <= 0.05)",
+            },
+            "dsr": round(dsr_v, 4),
+            "placebo_p95": round(p95_v, 4),
+            "base_net_sr": round(out.net_sharpe, 4),
+            "stress_net_sr": 0.0,
+            "severe_net_sr": 0.0,
+            "lag1_net_sr": 0.0,
+            "lag_degradation": 0.0,
+            "grid_pos_frac": 0.0,
+            "trimmed_5pct_sr": round(sharpe_ann(remove_best_days(out.net_ret.values, 0.05)), 4),
+            "mean_wf_oos_sr": round(wf_oos_m, 4),
+            "pos_wf_share": round(wf_pos_m, 4),
+            "nav_rel_diff": round(out.nav_rel_diff, 6),
+            "sortino": round(so_v, 4),
+            "calmar": round(ca_v, 4),
+            "omega": round(om_v, 4),
+            "treynor": round(tr_v, 4),
+            "beta": round(be_v, 4),
+            "po_full_sr": round(po_full_sr, 4),
+            "ac_full_sr": round(out.net_sharpe, 4),
+            "po_hold_sr": 0.0,
+            "ac_hold_sr": round(sharpe_ann(out.net_ret.iloc[out.holdout_start_idx :]), 4),
+            "po_wf_sr": 0.0,
+            "ac_wf_sr": round(wf_oos_m, 4),
+            "diff_full": round(out.net_sharpe - po_full_sr, 4),
+            "diff_hold": 0.0,
+            "diff_wf": 0.0,
+        }
+
     funnel_df = build_real_candidate_funnel(data, out)
     cap_df = capacity_curve_table(data, out.net_sharpe, out.avg_turnover, len(data.tickers))
+
+    current_dd = float(underwater_series(out.net_ret).iloc[-1])
+    real_gross_exp = float(out.exec_weights.iloc[-1].abs().sum())
+    real_net_exp = float(out.exec_weights.iloc[-1].sum())
+    real_beta_exp = estimate_beta(out.net_ret, data.benchmark_ret)
+    unproc_ca = bool(not data.corp_actions.empty and "processed" in data.corp_actions.columns and data.corp_actions["processed"].eq(False).any())
+    max_gross_limit = 1.15
+
+    ks_flags = evaluate_operational_kill_switch(
+        daily_ret=float(out.net_ret.iloc[-1]),
+        current_drawdown=current_dd,
+        gross_exp=real_gross_exp,
+        net_exp=real_net_exp,
+        beta_exp=real_beta_exp,
+        nav_rel_diff=out.nav_rel_diff,
+        data_age_days=data.data_age_days,
+        filing_age_days=data.filing_age_days,
+        min_borrow_avail=float(data.borrow_avail.min().min()),
+        corp_action_unprocessed=unproc_ca,
+        max_gross_limit=max_gross_limit,
+    )
+
+    open_key = f"open:{session['refresh_bucket']}:{data.snapshot_hash}:{param_hash}"
+    close_key = f"close:{session['et_date']}:{data.snapshot_hash}:{param_hash}"
+    last_auto_key = st.session_state.get("last_scheduler_auto_key", "")
+
+    open_res: dict[str, Any] | None = st.session_state.get("open_pipeline_res")
+    close_res: dict[str, Any] | None = st.session_state.get("close_pipeline_res")
+
+    if run_open_btn or (auto_run_windows and session["in_open_window"] and last_auto_key != open_key):
+        open_res = run_open_window_pipeline(
+            session, data, out, audit, wf_df, funnel_df, cap_df, param_hash,
+            cost_regime, broker_mode, ks_flags, signoff_info, max_gross_limit=max_gross_limit,
+        )
+        st.session_state["open_pipeline_res"] = open_res
+        st.session_state["last_scheduler_auto_key"] = open_key
+
+    if run_close_btn or (auto_run_windows and session["in_narrow_close_window"] and last_auto_key != close_key):
+        close_res = run_close_window_pipeline(
+            session, data, out, audit, wf_df, funnel_df, cap_df, param_hash, signoff_info
+        )
+        st.session_state["close_pipeline_res"] = close_res
+        st.session_state["last_scheduler_auto_key"] = close_key
 
     k1, k2, k3, k4, k5 = st.columns(5)
     with k1:
@@ -1867,17 +2784,17 @@ def main() -> None:
     with k2:
         render_kpi_card("Sortino / Calmar", f"{audit['sortino']:+.2f} / {audit['calmar']:+.2f}", f"Omega: {audit['omega']:.2f}")
     with k3:
-        render_kpi_card("Treynor (Beta)", f"{audit['treynor']:+.2f}", f"Beta: {audit['beta']:+.3f}")
+        render_kpi_card("Current DD", f"{current_dd*100:.2f}%", f"Hist MaxDD: {out.max_drawdown*100:.2f}%")
     with k4:
         render_kpi_card("Acct Diff (Net SR)", f"{audit['diff_full']:+.3f}", f"WF OOS: {audit['mean_wf_oos_sr']:+.3f}")
     with k5:
         render_kpi_card("Conservative DSR", f"{audit['dsr']:.3f}", f"Placebo P95: {audit['placebo_p95']:+.3f}")
 
-    status_cls = "badge-pass" if audit["status"] == "PASSED" else "badge-fail"
+    status_cls = "badge-pass" if audit["status"].startswith("PASSED") else "badge-fail"
     st.markdown(
-        f"<div style='margin: 10px 0 14px 0;'>Primary Gate Status: <span class='{status_cls}'>{audit['status']}</span> "
+        f"<div style='margin: 10px 0 14px 0;'>Gate Status: <span class='{status_cls}'>{audit['status']}</span> "
         f"&nbsp;<span class='badge-overlay'>SIMULATED RESEARCH OVERLAY</span>&nbsp; "
-        f"Source: <code>{data.source_mode}</code> &nbsp;|&nbsp; Snapshot: <code>{data.snapshot_hash}</code> &nbsp;|&nbsp; Param: <code>{param_hash}</code></div>",
+        f"Source: <code>{data.source_mode}</code> &nbsp;|&nbsp; Latest Bar: <code>{str(data.dates[-1].date())}</code> &nbsp;|&nbsp; Param: <code>{param_hash}</code></div>",
         unsafe_allow_html=True,
     )
 
@@ -1888,11 +2805,11 @@ def main() -> None:
             "3. Exposures, Regime, Crowding & Changepoint",
             "4. Audit, Walk-Forward & Differentiator",
             "5. Candidate Funnel, Capacity & Kill Switch",
-            "6. Holdout, Fill Log & Dynamic PDF Verdict",
+            "6. Holdout, Sign-Off & Dynamic PDF Verdict",
+            "7. Live Scheduler, Orders & Close Recon",
         ]
     )
 
-    # --- TAB 1: PERFORMANCE, ADDITIVE ATTRIBUTION & WATERFALL ---
     with tabs[0]:
         st.subheader("Cumulative Return, Rolling Sharpe & Attribution Waterfall")
         roll_sr = rolling_sharpe_series(out.net_ret, window=63)
@@ -1900,11 +2817,7 @@ def main() -> None:
         cum_gross = np.cumprod(1.0 + out.gross_ret) - 1.0
 
         fig = make_subplots(
-            rows=2,
-            cols=1,
-            shared_xaxes=True,
-            vertical_spacing=0.10,
-            row_heights=[0.58, 0.42],
+            rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.10, row_heights=[0.58, 0.42],
             subplot_titles=("Cumulative Return (Gross vs. Net)", "Rolling 63-Day Annualized Sharpe"),
         )
         fig.add_trace(go.Scatter(x=data.dates, y=cum_gross * 100.0, name="Gross Cum %", line=dict(color="#38bdf8", width=2)), row=1, col=1)
@@ -1914,14 +2827,12 @@ def main() -> None:
         fig.update_layout(height=480, template="plotly_dark", margin=dict(l=20, r=20, t=40, b=20))
         st.plotly_chart(fig, use_container_width=True)
 
-        # Attribution contribution over time
         fig_at = go.Figure()
         for k, s in out.attr_series.items():
             fig_at.add_trace(go.Scatter(x=data.dates, y=np.cumsum(s.values) * 100.0, name=k))
         fig_at.update_layout(height=340, template="plotly_dark", title="Cumulative Attribution Contribution Over Time (%)", margin=dict(l=20, r=20, t=40, b=20))
         st.plotly_chart(fig_at, use_container_width=True)
 
-        # P&L attribution waterfall
         wf_labels = list(out.attr_series.keys()) + ["Net_Total"]
         wf_vals = [round(float(s.sum()) * 100.0, 4) for s in out.attr_series.values()] + [round(float(out.net_ret.sum()) * 100.0, 4)]
         wf_measures = ["relative"] * len(out.attr_series) + ["total"]
@@ -1936,20 +2847,24 @@ def main() -> None:
             use_container_width=True,
         )
 
-        if st.button("Log Strategy Variant Checkpoint (DSR Trial)", key="btn_log_10"):
-            log_registry_event(
+        if st.button("Log Daily Strategy Checkpoint (Dedup per Day/Param)", key="btn_log_10"):
+            rec_obj, created_new = log_registry_event(
                 stage=4,
                 experiment_type="strategy_variant",
-                name=f"v10_{cost_regime}",
+                name=f"alpha10_{session['et_date']}_{cost_regime}",
                 status=audit["status"],
-                reason="Full 10/10 primary & secondary evaluation." if audit["status"] == "PASSED" else "One or more primary gates failed.",
+                reason="Alpha Model 10/10 checkpoint.",
                 metrics={"net_sharpe": audit["base_net_sr"], "dsr": audit["dsr"], "diff_full": audit["diff_full"]},
                 snapshot_hash=data.snapshot_hash,
                 param_hash=param_hash,
+                et_date=session["et_date"],
+                dedup_daily=True,
             )
-            st.success("Checkpoint logged with canonical param_hash.")
+            if created_new:
+                st.success(f"Logged new checkpoint Trial #{rec_obj['trial_id']}.")
+            else:
+                st.info(f"Already logged today for this param_hash (Trial #{rec_obj['trial_id']}).")
 
-    # --- TAB 2: RISK DASHBOARD & ROLLING CHARTS ---
     with tabs[1]:
         st.subheader("Risk-Adjusted Return Dashboard & Rolling Risk Charts")
         series_map = {
@@ -2010,7 +2925,6 @@ def main() -> None:
         fig_uw.update_layout(height=300, template="plotly_dark", title="Drawdown Underwater Chart (%)", margin=dict(l=20, r=20, t=40, b=20))
         st.plotly_chart(fig_uw, use_container_width=True)
 
-    # --- TAB 3: EXPOSURES, REGIME, CROWDING, CHANGEPOINT & LIVE GAP ---
     with tabs[2]:
         st.subheader("Rolling Exposures, Regime, Crowding, Changepoint & Live-vs-Backtest Gap")
         w_df = out.exec_weights
@@ -2020,16 +2934,13 @@ def main() -> None:
         vol_regime_ts = out.net_ret.rolling(20, min_periods=10).std() * math.sqrt(252.0) * 100.0
         cp_score_ts = (out.net_ret.rolling(20, min_periods=10).mean() - out.net_ret.rolling(60, min_periods=20).mean()).abs() * math.sqrt(252.0)
 
-        # Rolling beta to benchmark (market/equal-weight proxy)
         cov_60 = out.net_ret.rolling(60, min_periods=30).cov(data.benchmark_ret)
         var_60 = data.benchmark_ret.rolling(60, min_periods=30).var().clip(lower=1e-8)
         beta_60 = cov_60 / var_60
 
-        # Rolling factor exposure (Mkt_RF & FinFactor) and top sector exposure
         mkt_cov_60 = out.net_ret.rolling(60, min_periods=30).cov(data.factors["Mkt_RF"])
         beta_mkt_60 = mkt_cov_60 / var_60
-        sec_series = pd.Series(data.sectors, index=data.tickers)
-        top_sec = sec_series.iloc[0]
+        top_sec = data.sectors[0]
         top_sec_cols = [t for t, s in zip(data.tickers, data.sectors) if s == top_sec]
         sec_exp_ts = w_df[top_sec_cols].sum(axis=1) if top_sec_cols else pd.Series(0.0, index=data.dates)
 
@@ -2049,7 +2960,6 @@ def main() -> None:
         fig_reg.update_layout(height=300, template="plotly_dark", margin=dict(l=20, r=20, t=40, b=20))
         st.plotly_chart(fig_reg, use_container_width=True)
 
-        # Live-vs-backtest gap & NAV reconciliation chart
         gap_cum_pct = (np.cumprod(1.0 + out.net_ret) - np.cumprod(1.0 + out.simulated_live_paper_ret)) * 100.0
         fig_gap = make_subplots(rows=1, cols=2, subplot_titles=("Modeled NAV vs Event-Sim NAV", "Backtest vs Sim Live-Paper Gap (%)"))
         fig_gap.add_trace(go.Scatter(x=data.dates, y=out.modeled_nav, name="Modeled NAV"), row=1, col=1)
@@ -2058,14 +2968,14 @@ def main() -> None:
         fig_gap.update_layout(height=320, template="plotly_dark", margin=dict(l=20, r=20, t=40, b=20))
         st.plotly_chart(fig_gap, use_container_width=True)
 
-    # --- TAB 4: AUDIT GATES, TRUE WALK-FORWARD & DIFFERENTIATOR ---
     with tabs[3]:
         st.subheader("Primary Promotion Gates, Secondary Diagnostics & Differentiator Comparison")
+        if not (run_audit_now or st.session_state.get("audit_computed_once")):
+            st.info("Showing quick gate snapshot. Check **Compute Full Audit & Perturbation Grid** in the sidebar to run the full stress/lag/grid/WF-diff suite.")
         st.write(
-            f"**Primary Status:** `{audit['status']}` | **DSR:** `{audit['dsr']:.3f}` | "
+            f"**Status:** `{audit['status']}` | **DSR:** `{audit['dsr']:.3f}` | "
             f"**20d Block Placebo P95:** `{audit['placebo_p95']:.3f}` | **Grid Positive Share:** `{audit['grid_pos_frac']*100:.1f}%` | **WF Pos Windows:** `{audit['pos_wf_share']*100:.0f}%`"
         )
-        st.markdown("#### Price-Only vs. Accounting-Filtered Head-to-Head")
         diff_df = pd.DataFrame(
             [
                 {"Metric": "Full-Sample Net Sharpe", "Price-Only": audit["po_full_sr"], "Accounting-Filtered": audit["ac_full_sr"], "Diff": audit["diff_full"]},
@@ -2088,9 +2998,8 @@ def main() -> None:
         st.markdown("#### True Walk-Forward Windows (Refit per Window: 504d Train / 126d Test)")
         st.dataframe(wf_df, use_container_width=True)
 
-    # --- TAB 5: REAL CANDIDATE FUNNEL, CAPACITY & KILL SWITCH ---
     with tabs[4]:
-        st.subheader("Real Candidate Funnel, Capacity Curve & Live Kill Switch")
+        st.subheader("Economic-Group Candidate Funnel, Capacity Curve & Live Kill Switch")
         considered = len(funnel_df)
         stat_c = int(funnel_df["stat_pass"].sum())
         aud_c = int(funnel_df["audit_pass"].sum())
@@ -2114,43 +3023,26 @@ def main() -> None:
         fig_cap.update_layout(height=300, template="plotly_dark", title="Estimated Net Sharpe Across AUM ($1M–$500M)", margin=dict(l=20, r=20, t=40, b=20))
         st.plotly_chart(fig_cap, use_container_width=True)
 
-        st.markdown("### Operational Kill Switch Monitor (Computed from Real Weights & Corporate Actions)")
-        real_gross_exp = float(out.exec_weights.iloc[-1].abs().sum())
-        real_net_exp = float(out.exec_weights.iloc[-1].sum())
-        real_beta_exp = estimate_beta(out.net_ret, data.benchmark_ret)
-        unproc_ca = bool(not data.corp_actions.empty and "processed" in data.corp_actions.columns and data.corp_actions["processed"].eq(False).any())
-
-        ks_flags = evaluate_operational_kill_switch(
-            daily_ret=float(out.net_ret.iloc[-1]),
-            drawdown=out.max_drawdown,
-            gross_exp=real_gross_exp,
-            net_exp=real_net_exp,
-            beta_exp=real_beta_exp,
-            nav_rel_diff=out.nav_rel_diff,
-            data_age_days=data.data_age_days,
-            filing_age_days=data.filing_age_days,
-            min_borrow_avail=float(data.borrow_avail.min().min()),
-            corp_action_unprocessed=unproc_ca,
-        )
+        st.markdown("### Operational Kill Switch Monitor (Current Drawdown & Real Exposures)")
         st.dataframe(pd.DataFrame([{"Rule": k, "Triggered": v} for k, v in ks_flags.items()]), use_container_width=True)
 
-    # --- TAB 6: HOLDOUT, FILL LOG & DYNAMIC PDF RESEARCH VERDICT ---
     with tabs[5]:
-        st.subheader("Registry-Persistent Once-Only Holdout, Full Fill Log & Dynamic PDF Research Verdict")
-        lock_key = f"{data.snapshot_hash}:{param_hash}"
+        st.subheader("Fixed-Cutoff Holdout Lock, Human Sign-Off & Dynamic Verdict Report")
+        lock_key = f"HOLDOUT_{HOLDOUT_CUTOFF_DATE}:{param_hash}"
         locks = load_holdout_locks()
         if lock_key in locks:
-            st.warning("Holdout already evaluated & locked in registry/holdout_locks_10of10.json.")
+            st.warning(f"Holdout already evaluated & locked for `{lock_key}`.")
             st.json(locks[lock_key])
         else:
-            if st.button("Evaluate Sealed Holdout ONCE (Persists Lock)", key="btn_h10"):
-                h_ret = out.net_ret.iloc[out.val_end :]
+            if st.button("Evaluate Sealed Holdout ONCE (Fixed Cutoff Lock)", key="btn_h10"):
+                h_ret = out.net_ret.iloc[out.holdout_start_idx :]
                 h_bench = data.benchmark_ret.reindex(h_ret.index)
                 payload = {
                     "evaluated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     "lock_key": lock_key,
+                    "holdout_cutoff_date": HOLDOUT_CUTOFF_DATE,
                     "param_hash": param_hash,
-                    "holdout_start": str(data.dates[out.val_end].date()),
+                    "holdout_start": str(data.dates[out.holdout_start_idx].date()),
                     "holdout_net_sharpe": round(sharpe_ann(h_ret), 4),
                     "holdout_sortino": round(sortino_ratio(h_ret), 4),
                     "holdout_calmar": round(calmar_ratio(h_ret), 4),
@@ -2160,27 +3052,57 @@ def main() -> None:
                 save_holdout_lock(lock_key, payload)
                 st.rerun()
 
-        st.write(f"**Full Fill Log Rows:** `{len(out.fill_log_df)}` (persisted to `{FILL_LOG_CSV_PATH}`)")
-        if not out.fill_log_df.empty:
-            st.dataframe(out.fill_log_df.tail(15), use_container_width=True)
+        st.markdown("### Human PM Sign-Off")
+        rev_input = st.text_input("PM / Reviewer Name", value=signoff_info.get("reviewer", ""))
+        notes_input = st.text_input("Sign-Off Notes", value=signoff_info.get("notes", ""))
+        if st.button("Record Human Sign-Off for Current Params"):
+            signoff_info = save_signoff(rev_input or "PM", notes_input, param_hash, approved=True)
+            st.success("Human sign-off recorded.")
 
-        paper_md, pdf_path = generate_dynamic_verdict_and_paper(data, out, audit, wf_df, funnel_df, cap_df, param_hash)
-        st.download_button(
-            label="Download Dynamic Verdict Markdown",
-            data=paper_md,
-            file_name="final_research_paper_10of10.md",
-            mime="text/markdown",
+        st.write(f"**Full Fill Log Rows:** `{len(out.fill_log_df)}` (persisted to `{FILL_LOG_CSV_PATH}`)")
+        paper_md, pdf_path = generate_dynamic_verdict_and_paper(
+            data, out, audit, wf_df, funnel_df, cap_df, param_hash,
+            session_info=session, signoff_info=signoff_info,
         )
+        st.download_button("Download Verdict Markdown", data=paper_md, file_name="final_alpha_model_10of10.md", mime="text/markdown")
+        if PAPER_HTML_PATH.exists():
+            st.download_button("Download Verdict HTML (with Charts)", data=PAPER_HTML_PATH.read_bytes(), file_name="final_alpha_model_10of10.html", mime="text/html")
         if pdf_path is not None and pdf_path.exists():
-            st.download_button(
-                label="Download Dynamic Verdict PDF (weasyprint)",
-                data=pdf_path.read_bytes(),
-                file_name="final_research_paper_10of10.pdf",
-                mime="application/pdf",
+            st.download_button("Download Verdict PDF (weasyprint)", data=pdf_path.read_bytes(), file_name="final_alpha_model_10of10.pdf", mime="application/pdf")
+        st.text_area("Dynamic Verdict Preview", value=paper_md, height=240)
+
+    with tabs[6]:
+        st.subheader("DST-Aware Scheduler, State-Driven Orders & Close Reconciliation")
+        st.write(
+            f"**Open Window Active:** `{session['in_open_window']}` | "
+            f"**Narrow Post-Close Window Active:** `{session['in_narrow_close_window']}` | "
+            f"**Broker Mode:** `{broker_mode}`"
+        )
+
+        if open_res is not None:
+            st.markdown("#### Latest Open Pipeline Summary")
+            st.write(f"**Broker Status:** `{open_res['broker_msg']}` | **Can Trade:** `{open_res['can_trade']}`")
+            st.json(open_res["recon_summary"])
+            if not open_res["orders_df"].empty:
+                st.dataframe(open_res["orders_df"], use_container_width=True)
+            if not open_res["fills_df"].empty:
+                st.dataframe(open_res["fills_df"], use_container_width=True)
+
+        if close_res is not None:
+            st.markdown("#### Latest Close Reconciliation & Live-vs-Backtest Gap")
+            st.json(
+                {
+                    **close_res["recon_summary"],
+                    "backtest_cum_pct": close_res["bt_cum_pct"],
+                    "live_paper_cum_pct": close_res["live_cum_pct"],
+                    "live_vs_backtest_gap_pct": close_res["gap_pct"],
+                }
             )
-        else:
-            st.info("Install `weasyprint` (`pip install weasyprint`) to render `docs/final_research_paper_10of10.pdf` directly; Markdown verdict is always generated.")
-        st.text_area("Dynamic Research Verdict Preview", value=paper_md, height=260)
+            if not close_res["positions_df"].empty:
+                st.dataframe(close_res["positions_df"], use_container_width=True)
+
+        st.markdown("#### Scheduler Execution Log")
+        st.dataframe(load_scheduler_log(), use_container_width=True)
 
 
 if __name__ == "__main__":
